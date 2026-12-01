@@ -170,6 +170,13 @@ registerBackpackProjectSchemePrivileges();
 
 app.setName('Papers');
 
+if (process.platform === 'linux') {
+  app.commandLine.appendSwitch('js-flags', '--max-old-space-size=256');
+  app.commandLine.appendSwitch('renderer-process-limit', '2');
+  app.commandLine.appendSwitch('disable-background-networking');
+  app.commandLine.appendSwitch('disable-extensions');
+}
+
 // Keep every Papers-owned runtime file off C:. The packaged application lives
 // in <Papers>/App and stores persistent state in <Papers>/Data, leaving one
 // self-contained Papers master folder. Tests and development remain isolated.

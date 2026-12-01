@@ -852,7 +852,7 @@ export class PapersHostFacade implements HostFacade, PermissionPrompter {
     }
     const deviceId=parsed.searchParams.get('papers-device');
     if(inlineGroupId==='sibling'){
-      const destination=this.deps.projectSiblingDestination?.(context.surfaceId);
+      const destination=context.surfaceId?this.deps.projectSiblingDestination?.(context.surfaceId):null;
       if(!destination)return this.runProjectOwnership(projectId,()=>this.openWorkspaceSurfaceFromControlUngated(context.windowId,projectId,parsed.toString()));
       const topology=this.deps.workspaceTopology?.(context.windowId),parent=topology?.surfaces.find(surface=>surface.surfaceId===destination.parentSurfaceId);
       if(!parent||!this.deps.attachInlineDevicePage)throw Error('The containing Papers page closed.');

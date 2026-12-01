@@ -27,8 +27,10 @@
  * guarded.
  */
 
+import * as path from 'node:path';
 import { createHelperProcessTransport, type ChildLikeProcess } from './helperProcessTransport';
 import { createWindowCapabilitySupervisor, type WindowCapabilitySupervisor } from './windowCapabilitySupervisor';
+import { resolveLinuxX11DaemonPath, spawnLinuxWindowHelperProcess } from './linuxX11Daemon';
 import {
   resolveWindowsPowerShellRuntime,
   spawnWindowHelperProcess,
@@ -129,7 +131,10 @@ function defaultResolvePaths(): WindowHelperResourcePaths {
 
 export function createWindowHelperFactory(options: WindowHelperFactoryOptions = {}): WindowHelperFactory {
   const resolvePaths = options.resolvePaths ?? defaultResolvePaths;
-  const createProcess = options.createProcess ?? ((snapshot) => spawnWindowHelperProcess(snapshot.runtimePath, snapshot.paths.helperPath));
+  const createProcess = options.createProcess ?? ((snapshot) =>
+    platform === 'linux'
+      ? spawnLinuxWindowHelperProcess(snapshot.runtimePath)
+      : spawnWindowHelperProcess(snapshot.runtimePath, snapshot.paths.helperPath));
   const platform = options.platform ?? process.platform;
   const systemRoot = options.systemRoot ?? process.env.SystemRoot ?? process.env.WINDIR ?? '';
 
@@ -163,6 +168,14 @@ export function createWindowHelperFactory(options: WindowHelperFactoryOptions = 
    * nothing is spawned. */
   function buildSnapshot(): WindowHelperStartSnapshot | null {
     try {
+      if (platform === 'linux') {
+        const daemonPath = resolveLinuxX11DaemonPath();
+        if (!daemonPath) return null;
+        return {
+          runtimePath: daemonPath,
+          paths: { directory: path.dirname(daemonPath), helperPath: daemonPath, adapterPath: daemonPath, manifestPath: daemonPath },
+        };
+      }
       if (platform !== 'win32') return null;
       const runtime = resolveWindowsPowerShellRuntime({ systemRoot, platform });
       if (!runtime.ok) return null;

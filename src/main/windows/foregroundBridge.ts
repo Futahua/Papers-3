@@ -24,6 +24,7 @@
 import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { createLinuxForegroundBridge, resolveLinuxX11DaemonPath } from './linuxX11Daemon';
 
 /** One activation attempt, as the native bridge reported it. */
 export interface ForegroundAttempt {
@@ -147,6 +148,14 @@ export function foregroundBridgeUnavailableReason(): string | null {
  */
 export function createForegroundBridge(options: ForegroundBridgeOptions): ForegroundBridge | null {
   const timeout = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  if (process.platform === 'linux') {
+    const daemonPath = resolveLinuxX11DaemonPath();
+    if (!daemonPath) {
+      lastCompileError = 'papers-x11d binary is not built (run resources/native/linux/build.sh)';
+      return null;
+    }
+    return createLinuxForegroundBridge(daemonPath, timeout);
+  }
   const executable = path.join(options.cacheDirectory, FOREGROUND_BRIDGE_EXECUTABLE);
 
   let sourceBytes: Buffer;
