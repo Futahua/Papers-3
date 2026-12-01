@@ -103,17 +103,27 @@ public sealed class PaneCoordinatorHost:Form {
         try{SetProcessDpiAwarenessContext(new IntPtr(-4));}catch(EntryPointNotFoundException){}
         if(args.Length==2&&args[0]=="--guard"){PaneCoordinator.Guard(args[1]);return;}
         if(args.Length!=4)return;
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException+=(sender,eventArgs)=>Console.Error.WriteLine("Native UI callback failed: "+eventArgs.Exception);
         Application.EnableVisualStyles();var endpoint=new PaneCoordinatorHost(args);
         Application.Run(new ApplicationContext());GC.KeepAlive(endpoint);
     }
     void Emit(object data){lock(output)Console.WriteLine(json.Serialize(data));}
     T UI<T>(Func<T> task){
-        T result=default(T);Exception failure=null;
-        using(var done=new ManualResetEvent(false)){
-            BeginInvoke((Action)(()=>{try{result=task();}catch(Exception error){failure=error;}finally{done.Set();}}));
-            if(!done.WaitOne(12000))throw new Exception("Native command timed out.");
-        }
-        if(failure!=null)throw failure;return result;
+        // A timed-out caller must never dispose a signal still owned by the UI callback.
+        var completion=new System.Threading.Tasks.TaskCompletionSource<T>();
+        int state=0; // queued, running, abandoned
+        BeginInvoke((Action)(()=>{
+            if(Interlocked.CompareExchange(ref state,1,0)!=0)return;
+            try{completion.TrySetResult(task());}catch(Exception error){completion.TrySetException(error);}
+        }));
+        try{
+            if(!completion.Task.Wait(12000)){
+                Interlocked.CompareExchange(ref state,2,0);
+                throw new Exception("Native command timed out.");
+            }
+            return completion.Task.Result;
+        }catch(AggregateException error){throw error.GetBaseException();}
     }
     static string ReadText(Dictionary<string,object> r,string key,string fallback=""){object value;return r.TryGetValue(key,out value)&&value is string?(string)value:fallback;}
     static long Number(Dictionary<string,object> r,string key,long fallback=0){object value;return r.TryGetValue(key,out value)?Convert.ToInt64(value):fallback;}
@@ -133,13 +143,13 @@ public sealed class PaneCoordinatorHost:Form {
         icon=null;try{using(var process=Process.GetProcessById((int)pid))using(var image=Icon.ExtractAssociatedIcon(process.MainModule.FileName))using(var bitmap=image.ToBitmap())using(var stream=new MemoryStream()){bitmap.Save(stream,System.Drawing.Imaging.ImageFormat.Png);icon="data:image/png;base64,"+Convert.ToBase64String(stream.ToArray());}}catch{}icons[pid]=icon;return icon;}
     object Snapshot(Binding binding){var pane=binding.Pane;var scope=pane.Scope;
         return new{binding=binding.Token,bindingGeneration=scope.BindingGeneration,stateRevision=scope.StateRevision,geometryRevision=scope.GeometryRevision,nativeEdgeRevision=scope.NativeEdgeRevision,
-            viewport=Local(scope.Viewport),tree=Tree(scope.Root),presented=scope.Presented,
+            viewport=Local(scope.Viewport),tree=Tree(scope.Root),presented=scope.Presented,compactGroup=scope.CompactGroup,compactFits=scope.CompactGroup==null||pane.FitsCompact(scope.CompactGroup),
             groups=scope.Order.Select(id=>{var g=pane.Group(id);bool max=g.Presentation=="maximized";return new{id,selected=g.SelectedTab,presentation=g.Presentation,
                 slot=Local(max?scope.Viewport:PaneLayout.Slot(scope,g)),content=Local(max?PaneLayout.Content(scope,scope.Viewport):g.ResolvedFrame),
                 tabs=g.OrderedTabs.Select(tab=>{var dormant=pane.Dormant(tab);if(dormant!=null)return (object)new{id=tab,kind="dormant",active=g.SelectedTab==tab,title=dormant.Title??"Unavailable application",icon=dormant.Icon,canOpen=!string.IsNullOrEmpty(dormant.Url)};
                     if(pane.IsDocument(tab))return (object)new{id=tab,kind="document",active=g.SelectedTab==tab,preview=pane.DocumentReference(tab)};
                     var p=pane.Find(tab);var text=new System.Text.StringBuilder(512);GetWindowText(p.Session.Handle,text,text.Capacity);p.LastTitle=text.ToString();p.LastIcon=PeerIcon(p.Session.Saved.Pid);
-                    return new{id=tab,kind="native",active=g.SelectedTab==tab,title=text.ToString(),icon=PeerIcon(p.Session.Saved.Pid),handle=p.Session.Handle.ToInt64(),pid=p.Session.Saved.Pid};}).ToArray()};}).ToArray()};
+                    return new{id=tab,kind="native",active=g.SelectedTab==tab,title=text.ToString()+(Native.IsHungAppWindow(p.Session.Handle)?" · Not responding":""),icon=PeerIcon(p.Session.Saved.Pid),handle=p.Session.Handle.ToInt64(),pid=p.Session.Saved.Pid};}).ToArray()};}).ToArray()};
     }
     void Publish(string key,Binding binding){
         if(binding.Pane==null||binding.Pane.Released||binding.Loading)return;
@@ -226,7 +236,7 @@ public sealed class PaneCoordinatorHost:Form {
         else if(op=="create-group")pane.CreateGroup(group,ReadText(r,"newGroupId"),ReadText(r,"side"),generation,state);
         else if(op=="relocate-group")pane.RelocateGroup(group,ReadText(r,"destination"),ReadText(r,"side"),generation,state);
         else if(op=="close-group")pane.CloseGroup(group,ReadText(r,"destination"),generation,state);
-        else if(op=="presentation")pane.SetGroupPresentation(group,ReadText(r,"mode"),generation,state);
+        else if(op=="presentation"){var linked=ReadText(r,"side");if(linked.StartsWith("link:"))pane.SetLinkedPresentation(group,ReadText(r,"mode"),linked,generation,state);else pane.SetGroupPresentation(group,ReadText(r,"mode"),generation,state);}
         else if(op=="document-edge")pane.ResizeDocumentEdge(group,ReadText(r,"edge"),(int)Math.Round(Convert.ToDouble(r["position"])*DpiScale),generation,state);
         else if(op=="detach")pane.DetachTab(tab,generation,state);
         else if(op=="release"){pane.SaveMount(binding.Mount);pane.Release();scopes.Remove(key);return new{ok=true};}

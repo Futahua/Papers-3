@@ -49,6 +49,7 @@ public sealed partial class PaneCoordinator : IDisposable {
     int? authoredLeftOffset;
     readonly Dictionary<IntPtr,PanePeer> popupOwners=new Dictionary<IntPtr,PanePeer>();
     long moveGeneration,gestureGeneration;
+    DateTime placementSettleUntil=DateTime.MinValue;
     public readonly PaneScope Scope;
     public SavedShape HostRegionForHarness {get{return presentation.Saved.Shared;}}
     public long PlacementGeneration {get{return moveGeneration;}}
@@ -71,7 +72,7 @@ public sealed partial class PaneCoordinator : IDisposable {
             popupHook=Native.SetWinEventHook(Show,Hide,IntPtr.Zero,callback,0,0,0);
             if(geometryHook==IntPtr.Zero||moveHook==IntPtr.Zero||focusHook==IntPtr.Zero||destroyHook==IntPtr.Zero||popupHook==IntPtr.Zero)throw new Exception("WinEvent subscription failed.");
             liveness.Interval=350;
-            liveness.Tick+=(s,e)=>{try{ReconcileClosed();}catch(Exception error){Log("liveness-error",null,null,null,error.Message);}};
+            liveness.Tick+=(s,e)=>{try{ReconcileClosed();presentation.KeepOwnedDialogsAboveHost(Visible());}catch(Exception error){Log("liveness-error",null,null,null,error.Message);}};
             liveness.Start();Log("start",null,null,null,"hooks");
         }catch{
             foreach(var hook in new[]{geometryHook,moveHook,focusHook,destroyHook,popupHook})
@@ -105,11 +106,17 @@ public sealed partial class PaneCoordinator : IDisposable {
     public PanePeer Find(string id) {PanePeer p;if(!tabIndex.TryGetValue(id,out p))throw new Exception("Unknown tab.");return p;}
     public PaneGroup Group(string id){PaneGroup g;if(!Scope.Groups.TryGetValue(id,out g))throw new Exception("Unknown group.");return g;}
     PanePeer Selected(PaneGroup g){PanePeer p;return g.SelectedTab!=null&&tabIndex.TryGetValue(g.SelectedTab,out p)?p:null;}
+    public bool FitsCompact(string id){
+        if(Scope.CompactGroup==null)return true;
+        if(Scope.CompactGroup!=id)return false;
+        var g=Group(id);if(Selected(g)==null)return true;
+        var min=MinimumSize(g);return Scope.Viewport.Width>=min.Width&&Scope.Viewport.Height-Scope.HeaderHeight>=min.Height;
+    }
     internal IEnumerable<PanePeer> Visible(){
         if(!Scope.Presented||hostSuspended)return Enumerable.Empty<PanePeer>();
         var maximized=Scope.Order.FirstOrDefault(id=>Group(id).Presentation=="maximized");
-        return Scope.Order.Where(id=>maximized==null||id==maximized).Select(id=>Group(id))
-            .Where(g=>g.Presentation!="minimized").Select(Selected).Where(p=>p!=null&&p.Session.Valid());
+        return Scope.Order.Where(id=>Scope.CompactGroup!=null?id==Scope.CompactGroup:maximized==null||id==maximized).Select(id=>Group(id))
+            .Where(g=>(Scope.CompactGroup!=null?FitsCompact(g.Id):g.Presentation!="minimized")).Select(Selected).Where(p=>p!=null&&p.Session.Valid()&&!Native.IsHungAppWindow(p.Session.Handle));
     }
     void Notify(string cause){Log(cause,null,null,null,"snapshot");if(publish!=null)try{publish(Snapshot());}catch(Exception error){Log("snapshot-publish-error",null,null,null,error.Message);}}
     void Log(string cause,PanePeer p,Rectangle? request,Rectangle? actual,string action){
@@ -153,6 +160,8 @@ public sealed partial class PaneCoordinator : IDisposable {
                 bool held=false;
                 try{try{held=lease.WaitOne(0);}catch(AbandonedMutexException){held=true;}
                     if(!held)throw new Exception("Native window belongs to another live pane; recovery deferred.");
+                    RemoveProp(new IntPtr(peer.Window.Handle),HorizontalResizeProperty);
+                    RemoveProp(new IntPtr(peer.Window.Handle),HorizontalRequestProperty);
                     RestoreSavedWindow(peer.Window,true);
                 }catch(Exception error){failures.Add(error.Message);}
                 finally{if(held)try{lease.ReleaseMutex();}catch{}}
@@ -241,13 +250,15 @@ public sealed partial class PaneCoordinator : IDisposable {
         var actual=tabIndex.Values.Where(p=>p.Session.Valid()).Select(p=>new WindowSession(p.Session.Handle.ToInt64(),p.Session.Saved.Pid).Saved).ToArray();
         long state=Scope.StateRevision,geometry=Scope.GeometryRevision;double ratio=Scope.Ratio;bool shown=Scope.Presented;
         bool priorPanelMigration=protectedPanelsMigrated;
+        bool compactViewport=Scope.CompactViewport;string compactGroup=Scope.CompactGroup,activeGroup=Scope.ActiveGroup;
+        Scope.CompactViewport=compactViewport&&cause!="splitAndMove"&&cause!="createGroup"&&cause!="relocateGroup"&&cause!="document-edge-resize";
         var viewport=Scope.Viewport;var leftOffset=authoredLeftOffset;long nativeEdge=Scope.NativeEdgeRevision;
         try{
             action();
             if(!PaneLayout.Resolve(Scope,MinimumSize)&&(!expandForSelection||!WidenForSelection()))throw new Exception("Native minimum sizes reject split.");
             RefreshGroupVisibility();Reflow(null,cause);Paint();
         }catch{
-            Scope.Root=root;Scope.Ratio=ratio;Scope.Presented=shown;Scope.Viewport=viewport;authoredLeftOffset=leftOffset;Scope.NativeEdgeRevision=nativeEdge;
+            Scope.CompactGroup=compactGroup;Scope.ActiveGroup=activeGroup;Scope.Root=root;Scope.Ratio=ratio;Scope.Presented=shown;Scope.Viewport=viewport;authoredLeftOffset=leftOffset;Scope.NativeEdgeRevision=nativeEdge;
             protectedPanelsMigrated=priorPanelMigration;
             Scope.Order.Clear();Scope.Order.AddRange(order);Scope.Groups.Clear();
             foreach(var pair in groups){Scope.Groups.Add(pair.Key,pair.Value);var g=pair.Value;
@@ -263,12 +274,11 @@ public sealed partial class PaneCoordinator : IDisposable {
             // bounds, so only undo native state that actually changed.
             foreach(var saved in actual)try{if(!SavedWindowUnchanged(saved))RestoreSavedWindow(saved);}catch(Exception e){Log("command-rollback",null,null,null,e.Message);}
             try{Paint();}catch{}throw;
-        }
+        }finally{Scope.CompactViewport=compactViewport;}
         Scope.StateRevision=state+1;Scope.GeometryRevision=geometry+1;
         Stack(false,null);Notify(cause);
     }
-    public void SetViewport(Rectangle box,long revision,bool rootBoundary=false) {
-        if(rootBoundary)authoredLeftOffset=null;
+    public void SetViewport(Rectangle box,long revision) {
         Native.Rect hostBox;
         if(authoredLeftOffset.HasValue&&Native.GetWindowRect(host,out hostBox))
             box=Rectangle.FromLTRB(hostBox.L+authoredLeftOffset.Value,box.Top,box.Right,box.Bottom);
@@ -277,19 +287,21 @@ public sealed partial class PaneCoordinator : IDisposable {
         if(Scope.Groups.Values.Any(g=>g.Gesture!=null)){
             Scope.PendingViewport=box;Scope.PendingViewportRevision=revision;return;
         }
-        if(box.Width<PaneLayout.DefaultMinWidth||box.Height<PaneLayout.DefaultMinHeight)
+        if(box.Width<1||box.Height<1)
             throw new Exception("Viewport too small for groups.");
+        Scope.CompactViewport=true;var previousCompact=Scope.CompactGroup;
         var previous=Scope.Viewport;long oldViewportRevision=Scope.ViewportRevision;
         var oldRoot=Scope.Root==null?null:Scope.Root.Copy();
         if(previous==box){Scope.ViewportRevision=revision;return;}
         var oldFrames=Scope.Order.ToDictionary(id=>id,id=>Group(id).ResolvedFrame);
         Scope.Viewport=box;
-        if(!PaneLayout.Resolve(Scope,MinimumSize)){Scope.Viewport=previous;Scope.ViewportRevision=oldViewportRevision;Scope.Root=oldRoot;
+        if(!PaneLayout.Resolve(Scope,MinimumSize)){Scope.CompactGroup=previousCompact;Scope.Viewport=previous;Scope.ViewportRevision=oldViewportRevision;Scope.Root=oldRoot;
             foreach(var pair in oldFrames)Group(pair.Key).ResolvedFrame=pair.Value;throw new Exception("Native minimum sizes reject viewport.");}
-        try{Reflow(null,"viewport");}catch{
+        try{RefreshGroupVisibility();Reflow(null,"viewport");}catch{
+            Scope.CompactGroup=previousCompact;
             Scope.Viewport=previous;Scope.ViewportRevision=oldViewportRevision;Scope.Root=oldRoot;
             foreach(var pair in oldFrames)Group(pair.Key).ResolvedFrame=pair.Value;
-            try{Reflow(null,"viewport-rollback");}catch{}throw;
+            try{RefreshGroupVisibility();Reflow(null,"viewport-rollback");}catch{}throw;
         }
         Scope.ViewportRevision=revision;Scope.GeometryRevision++;Notify("setViewport");
     }
@@ -302,11 +314,12 @@ public sealed partial class PaneCoordinator : IDisposable {
     public void Raise(){if(!stopped&&Scope.Presented){Paint();Stack(false,null);}}
     void ShowPeer(PanePeer p,bool show){
         if(p==null||!p.Session.Valid())return;
+        if(show)placementSettleUntil=DateTime.UtcNow.AddSeconds(15);
         p.Session.Show(show);
     }
     void RefreshGroupVisibility(){
         var max=Scope.Order.FirstOrDefault(id=>Group(id).Presentation=="maximized");
-        foreach(var id in Scope.Order){var g=Group(id);ShowPeer(Selected(g),Scope.Presented&&!hostSuspended&&g.Presentation!="minimized"&&(max==null||max==id));}
+        foreach(var id in Scope.Order){var g=Group(id);ShowPeer(Selected(g),Scope.Presented&&!hostSuspended&&(Scope.CompactGroup!=null?FitsCompact(id):g.Presentation!="minimized"&&(max==null||max==id)));}
     }
     public void SetPresented(bool value){
         if(stopped||Scope.Presented==value)return;
@@ -360,8 +373,8 @@ public sealed partial class PaneCoordinator : IDisposable {
     public void SelectTab(string groupId,string tabId,long binding,long state) {
         Check(binding,state);PaneGroup g=Group(groupId);PanePeer p;tabIndex.TryGetValue(tabId,out p);
         if(TabGroup(tabId)!=groupId)throw new Exception("Tab belongs to another group.");
-        if(g.SelectedTab==tabId)return;
-        Change("selectTab",()=>{var old=Selected(g);g.SelectedTab=tabId;
+        if(g.SelectedTab==tabId&&(Scope.CompactGroup==null||Scope.CompactGroup==groupId))return;
+        Change("selectTab",()=>{Scope.ActiveGroup=groupId;var old=Selected(g);g.SelectedTab=tabId;
             if(p!=null){var minimum=NativeMinimum(p.Session.Handle);p.MinTrackWidth=minimum.Width;p.MinTrackHeight=minimum.Height;}
             if(old!=null)ShowPeer(old,false);},true);
         if(p!=null&&Visible().Contains(p))Stack(true,p);
@@ -449,6 +462,45 @@ public sealed partial class PaneCoordinator : IDisposable {
             g.Presentation=mode;
         },mode!="minimized");
     }
+    // Linked groups (As you Go grab-handle links, 2026-11-08). Maximizing a link gives its groups the page
+    // while keeping their sizes relative to each other: the other groups are minimized and each split between
+    // linked groups is re-weighted by their previous areas. Restoring the same link puts back the saved split
+    // ratios (when the topology is unchanged) and every group's presentation. spec is "link:<id>,<id>,...".
+    PaneSplit linkedSavedRoot;string linkedSavedShape,linkedSavedKey;Dictionary<string,string> linkedSavedModes;
+    public void SetLinkedPresentation(string id,string mode,string spec,long binding,long state){
+        Check(binding,state);Group(id);
+        var parts=spec.Substring(5).Split(new[]{"|keep:"},StringSplitOptions.None);
+        var members=new HashSet<string>(parts[0].Split(new[]{','},StringSplitOptions.RemoveEmptyEntries).Where(m=>Scope.Groups.ContainsKey(m)));members.Add(id);
+        // keep: linked groups the creator set on their own (Ctrl-click); a linked action leaves them as they are.
+        var keep=new HashSet<string>(parts.Length>1?parts[1].Split(new[]{','},StringSplitOptions.RemoveEmptyEntries):new string[0]);keep.ExceptWith(members);
+        var key=string.Join(",",members.OrderBy(m=>m,StringComparer.Ordinal));
+        if(mode=="maximized"){
+            PaneLayout.Ensure(Scope);
+            var shown=members.Where(m=>Group(m).Presentation!="minimized").ToArray();
+            double typical=shown.Length>0?shown.Average(m=>Area(Group(m).ResolvedFrame)):1.0;
+            var areas=members.ToDictionary(m=>m,m=>Group(m).Presentation=="minimized"?typical:Area(Group(m).ResolvedFrame));
+            Change("setLinkedPresentation",()=>{
+                linkedSavedRoot=Scope.Root==null?null:Scope.Root.Copy();linkedSavedShape=LinkShape(Scope.Root);linkedSavedKey=key;
+                linkedSavedModes=Scope.Groups.ToDictionary(p=>p.Key,p=>p.Value.Presentation);
+                foreach(var pair in Scope.Groups)if(!keep.Contains(pair.Key))pair.Value.Presentation=members.Contains(pair.Key)?"normal":"minimized";
+                Reweigh(Scope.Root,areas);
+            },true);
+        }else if(mode=="normal"&&linkedSavedKey==key&&linkedSavedModes!=null){
+            Change("restoreLinkedPresentation",()=>{
+                if(linkedSavedRoot!=null&&LinkShape(Scope.Root)==linkedSavedShape)Scope.Root=linkedSavedRoot.Copy();
+                foreach(var pair in linkedSavedModes)if(Scope.Groups.ContainsKey(pair.Key)&&!keep.Contains(pair.Key))Scope.Groups[pair.Key].Presentation=pair.Value=="maximized"?"normal":pair.Value;
+                linkedSavedRoot=null;linkedSavedShape=null;linkedSavedKey=null;linkedSavedModes=null;
+            },true);
+        }else SetGroupPresentation(id,mode,binding,state);
+    }
+    static double Area(Rectangle r){return Math.Max(1.0,(double)r.Width*r.Height);}
+    static string LinkShape(PaneSplit n){if(n==null)return "";if(n.Leaf)return n.GroupId;return "("+(n.Span?"S"+n.SpanEdge:n.Axis)+LinkShape(n.First)+"|"+LinkShape(n.Second)+")";}
+    static double Reweigh(PaneSplit n,Dictionary<string,double> areas){
+        if(n==null)return 0;if(n.Leaf){double a;return areas.TryGetValue(n.GroupId,out a)?a:0;}
+        double first=Reweigh(n.First,areas),second=Reweigh(n.Second,areas);
+        if(!n.Span&&first>0&&second>0)n.Ratio=Math.Max(0.1,Math.Min(0.9,first/(first+second)));
+        return first+second;
+    }
     bool Fullscreen(PanePeer p) {
         if(IsZoomed(p.Session.Handle))return true;
         int style=Native.GetWindowLong(p.Session.Handle,-16);
@@ -459,38 +511,66 @@ public sealed partial class PaneCoordinator : IDisposable {
             Math.Abs(raw.R-screen.Right)<=8&&Math.Abs(raw.B-screen.Bottom)<=8;
     }
     void Place(PanePeer p,Rectangle target,string cause) {
-        if(!p.Session.Valid()||Native.IsIconic(p.Session.Handle))return;
+        if(!p.Session.Valid()||Native.IsHungAppWindow(p.Session.Handle)||Native.IsIconic(p.Session.Handle))return;
         p.Session.NormalizeManaged();
         p.Session.Fullscreen=Fullscreen(p);
         if(p.Session.Fullscreen)return;
         Native.Rect before;if(!Native.GetWindowRect(p.Session.Handle,out before)||before.Box==target)return;
-        if(!Native.SetWindowPos(p.Session.Handle,IntPtr.Zero,target.X,target.Y,target.Width,target.Height,0x14))
+        if(!Native.SetWindowPos(p.Session.Handle,IntPtr.Zero,target.X,target.Y,target.Width,target.Height,0x4014))
             throw new Exception("SetWindowPos failed.");
         Native.Rect after;if(!Native.GetWindowRect(p.Session.Handle,out after))throw new Exception("Cannot observe placed HWND.");
+        // ASYNCWINDOWPOS prevents a foreign app's message loop from blocking ours.
+        // Observe its completed placement for a bounded interval before validation.
+        for(int attempt=0;after.Box!=target&&attempt<25;attempt++){
+            if(!p.Session.Valid()||Native.IsHungAppWindow(p.Session.Handle))return;
+            Thread.Sleep(10);if(!Native.GetWindowRect(p.Session.Handle,out after))return;
+        }
         p.ObservedOuter=after.Box;p.ObservedVisible=p.Session.Frame();
         if(after.Box!=target){
             var minimum=NativeMinimum(p.Session.Handle);
             p.MinTrackWidth=minimum.Width;p.MinTrackHeight=minimum.Height;
             Log("native-constraint",p,target,after.Box,"rejected placement; no geometry commit");
-            throw new Exception("Native peer refused requested geometry: cause="+cause+
-                "; requested="+target+"; observed="+after.Box+"; minimum="+minimum+".");
+            throw new Exception("Native peer refused requested geometry.");
         }
         p.Programmatic.Add(new PanePlacement{Generation=++moveGeneration,Actual=after.Box,At=DateTime.UtcNow,Cause=cause});
         if(p.Programmatic.Count>12)p.Programmatic.RemoveAt(0);
         Log(cause,p,target,after.Box,"SetWindowPos:NOACTIVATE|NOZORDER");
     }
-    void Reflow(PanePeer dragged,string cause) {
+    void Reflow(PanePeer dragged,string cause,bool placeDragged=false) {
+        placementSettleUntil=DateTime.UtcNow.AddSeconds(15);
         foreach(var id in Scope.Order){
             PaneGroup g=Group(id);PanePeer p=Selected(g);
-            if(p==null||p==dragged||!Scope.Presented||hostSuspended||g.Presentation=="minimized")continue;
+            if(p==null||(p==dragged&&!placeDragged)||!Scope.Presented||hostSuspended||(Scope.CompactGroup!=null?!FitsCompact(id):g.Presentation=="minimized"))continue;
             if(g.Gesture!=null&&dragged==null)continue;
             Place(p,g.Presentation=="maximized"?PaneLayout.Content(Scope,Scope.Viewport):g.ResolvedFrame,cause);
         }
         Paint();
     }
+    const string HorizontalResizeProperty="Papers.DockedHorizontalResize";
+    const string HorizontalRequestProperty="Papers.DockedHorizontalRequest";
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    static extern IntPtr RemoveProp(IntPtr hwnd,string name);
+
+    void UpdateHorizontalResizeTarget(PanePeer peer,bool visible) {
+        var hwnd=peer.Session.Handle;
+        if(!peer.Session.Valid())return;
+        int edges=0;
+        var group=Group(peer.GroupId);
+        if(visible&&group.Presentation=="normal"&&Scope.CompactGroup==null&&!peer.Session.Fullscreen){
+            if(PaneLayout.Boundary(Scope,group.Id,"left")!=null)edges|=1;
+            if(PaneLayout.Boundary(Scope,group.Id,"right")!=null)edges|=2;
+            if(edges==0&&group.ResolvedFrame.Left==Scope.Viewport.Left)edges=1;
+        }
+        if(Native.GetProp(hwnd,HorizontalResizeProperty).ToInt64()==edges)return;
+        if(edges==0)RemoveProp(hwnd,HorizontalResizeProperty);
+        else Native.SetProp(hwnd,HorizontalResizeProperty,new IntPtr(edges));
+    }
+
     void Paint() {
+        var visible=Visible().ToArray();
+        foreach(var peer in hwndIndex.Values)UpdateHorizontalResizeTarget(peer,visible.Contains(peer)&&!Fullscreen(peer));
         var frames=new List<Rectangle>();
-        foreach(var p in Visible()){
+        foreach(var p in visible){
             p.Session.Fullscreen=Fullscreen(p);
             if(p.Session.Fullscreen)continue;
             p.ObservedVisible=p.Session.Frame();frames.Add(p.ObservedVisible);
@@ -509,14 +589,6 @@ public sealed partial class PaneCoordinator : IDisposable {
         if((ev==Location||ev==Destroy||ev==Show||ev==Hide)&&obj!=0)return;
         if(ev==Destroy&&hwnd==host){Release();return;}
         if(ev==Destroy){PanePeer dead;if(hwndIndex.TryGetValue(hwnd,out dead)){RetireClosed(dead);return;}if(popupOwners.Remove(hwnd))Paint();return;}
-        // Returning to Papers must raise the selected native panes over intervening apps.
-        // Reject delayed focus notifications; geometry events still never reorder windows.
-        if(hwnd==host&&ev==Foreground){
-            if(Native.GetForegroundWindow()==host&&!Native.IsIconic(host)&&Scope.Presented){
-                Paint();if(hub==null)Stack(false,null);
-            }
-            return;
-        }
         PanePeer p;if(!hwndIndex.TryGetValue(hwnd,out p)) {
             if(hwnd==host&&(ev==Location||ev==Show||ev==Hide)){
                 bool suspend=Native.IsIconic(host)||!Native.IsWindowVisible(host);
@@ -545,12 +617,16 @@ public sealed partial class PaneCoordinator : IDisposable {
             if(g.SelectedTab!=p.TabId||!Native.GetWindowRect(hwnd,out actual))return;
             g.Gesture=new PaneGesture{InitialOuter=actual.Box,StartingBoundary=Scope.Order.Count==2?Group(Scope.Order[0]).ResolvedFrame.Right:0,
                 Generation=++gestureGeneration,OuterLeft=actual.L==Scope.Viewport.Left};
+            int request=Native.GetProp(hwnd,HorizontalRequestProperty).ToInt32();
+            if(request!=0)g.Gesture.Edge=(request&3)==1?"left":"right";
             Log("native-start",p,null,actual.Box,"gesture");
             return;
         }
         if(ev==End){
             var gesture=g.Gesture;
             if(gesture!=null){
+                ApplyHorizontalRequest(p,g,gesture);
+                RemoveProp(hwnd,HorizontalRequestProperty);
                 g.Gesture=null;
                 if(gesture.Changed&&Scope.Root!=null)Scope.Ratio=Scope.Root.Ratio;
                 if(Scope.PendingViewport.HasValue){var pending=Scope.PendingViewport.Value;var revision=Scope.PendingViewportRevision;
@@ -594,6 +670,7 @@ public sealed partial class PaneCoordinator : IDisposable {
         }
         var gestureNow=g.Gesture;
         if(gestureNow==null||g.SelectedTab!=p.TabId||p.Session.Fullscreen||Fullscreen(p)){Paint();return;}
+        if(ApplyHorizontalRequest(p,g,gestureNow))return;
         var initial=gestureNow.InitialOuter;
         // Lock the first qualifying edge for this gesture. Translation/corner moves cannot author a seam.
         if(gestureNow.Edge==null){
@@ -609,6 +686,21 @@ public sealed partial class PaneCoordinator : IDisposable {
             actual.T==initial.Top&&actual.L==initial.Left&&actual.R==initial.Right;
         if(!anchored)return;
         int position=edge=="left"?actual.L:edge=="right"?actual.R:edge=="top"?actual.T:actual.B;
+        CommitResize(p,gestureNow,edge,position,actual.Box,false);
+    }
+
+    bool ApplyHorizontalRequest(PanePeer peer,PaneGroup group,PaneGesture gesture){
+        int request=Native.GetProp(peer.Session.Handle,HorizontalRequestProperty).ToInt32();
+        if(request==0)return false;
+        string edge=(request&3)==1?"left":"right";
+        if(group.SelectedTab!=peer.TabId||gesture.Edge!=edge||peer.Session.Fullscreen)return true;
+        int position=request>>2;
+        int current=edge=="left"?group.ResolvedFrame.Left:group.ResolvedFrame.Right;
+        if(position!=current)CommitResize(peer,gesture,edge,position,group.ResolvedFrame,true);
+        return true;
+    }
+
+    void CommitResize(PanePeer p,PaneGesture gestureNow,string edge,int position,Rectangle observed,bool requested){
         var before=Scope.Order.ToDictionary(id=>id,id=>Group(id).ResolvedFrame);
         var root=Scope.Root.Copy();var viewport=Scope.Viewport;double ratio=Scope.Ratio;long edgeRevision=Scope.GeometryRevision;
         bool accepted=PaneLayout.AcceptEdge(Scope,p.GroupId,edge,position,MinimumSize);
@@ -620,14 +712,14 @@ public sealed partial class PaneCoordinator : IDisposable {
             if(accepted)Scope.GeometryRevision++;else {Scope.Viewport=viewport;Scope.Root=root;}
         }
         if(accepted){
-            try{Reflow(p,"native-resize-neighbor");gestureNow.Changed=true;
+            try{Reflow(p,"native-resize-neighbor",requested);gestureNow.Changed=true;
                 if(edge=="left"&&gestureNow.OuterLeft){Native.Rect owner;if(Native.GetWindowRect(host,out owner))authoredLeftOffset=position-owner.L;Scope.NativeEdgeRevision++;}
                 Notify("native-resize");}
             catch(Exception error){
                 Scope.Root=root;Scope.Viewport=viewport;Scope.Ratio=ratio;Scope.GeometryRevision=edgeRevision;
                 foreach(var pair in before)Group(pair.Key).ResolvedFrame=pair.Value;
-                try{Reflow(p,"resize-reject-rollback");}catch{}
-                Log("native-resize-rejected",p,null,actual.Box,error.Message);
+                try{Reflow(p,"resize-reject-rollback",requested);}catch{}
+                Log("native-resize-rejected",p,null,observed,error.Message);
             }
         }
     }
@@ -635,11 +727,11 @@ public sealed partial class PaneCoordinator : IDisposable {
         if(!hwndIndex.ContainsKey(peer.Session.Handle))return;
         PaneGroup group=Group(peer.GroupId);
         hwndIndex.Remove(peer.Session.Handle);tabIndex.Remove(peer.TabId);
-        if(group.SelectedTab==peer.TabId)group.SelectedTab=group.OrderedTabs.FirstOrDefault(id=>id!=peer.TabId&&!dormantPeers.ContainsKey(id))??peer.TabId;
+        if(group.SelectedTab==peer.TabId)group.SelectedTab=ResponsiveFallback(group,peer.TabId)??peer.TabId;
         documentGroups[peer.TabId]=group.Id;
         dormantPeers[peer.TabId]=new PaneMountPeer{TabId=peer.TabId,GroupId=group.Id,Title=peer.LastTitle,Icon=peer.LastIcon,Url=peer.RestoreUrl,
             Handle=peer.Session.Handle.ToInt64(),InstanceMark=peer.Session.Saved.InstanceMark,Pid=peer.Session.Saved.Pid,Started=Started(peer.Session.Saved.Pid)};
-        // Losing a window changes availability, never the user's group presentation.
+        // Unavailable applications retain the authored group presentation.
         bool interrupted=group.Gesture!=null;group.Gesture=null;
         try{peer.Lease.ReleaseMutex();}catch(Exception error){Log("retire-lease",peer,null,null,error.Message);}
         try{peer.Lease.Dispose();}catch{}
@@ -656,10 +748,43 @@ public sealed partial class PaneCoordinator : IDisposable {
         Stack(false,null);
         Notify("peer-destroyed");
     }
+    string ResponsiveFallback(PaneGroup group,string failed){
+        // Prefer a live native neighbour before a retained document/page surface.
+        int start=group.OrderedTabs.IndexOf(failed);
+        var candidates=group.OrderedTabs.Skip(start+1).Concat(group.OrderedTabs.Take(Math.Max(0,start))).ToArray();
+        foreach(var id in candidates){PanePeer peer;
+            if(tabIndex.TryGetValue(id,out peer)&&peer.Session.Valid()&&!Native.IsHungAppWindow(peer.Session.Handle))return id;
+        }
+        return candidates.FirstOrDefault(id=>!dormantPeers.ContainsKey(id)&&!tabIndex.ContainsKey(id));
+    }
+    void SettlePresentedPlacement(){
+        if(stopped||!Scope.Presented||hostSuspended||DateTime.UtcNow>placementSettleUntil||Scope.Groups.Values.Any(g=>g.Gesture!=null))return;
+        var maximum=Scope.Order.FirstOrDefault(id=>Group(id).Presentation=="maximized");bool repaint=false;
+        foreach(var id in Scope.Order){
+            var group=Group(id);if(Scope.CompactGroup!=null?!FitsCompact(id):group.Presentation=="minimized"||(maximum!=null&&maximum!=id))continue;
+            var peer=Selected(group);if(peer==null||!peer.Session.Valid()||Native.IsHungAppWindow(peer.Session.Handle)||Native.IsIconic(peer.Session.Handle))continue;
+            var target=group.Presentation=="maximized"?PaneLayout.Content(Scope,Scope.Viewport):group.ResolvedFrame;
+            Native.Rect before;if(!Native.GetWindowRect(peer.Session.Handle,out before)||before.Box==target)continue;
+            try{Place(peer,target,"presentation-settle");repaint=true;}
+            catch(Exception error){Log("presentation-settle-retry",peer,target,null,error.Message);}
+        }
+        if(repaint)Paint();
+    }
     public void ReconcileClosed(){
         if(stopped)return;
-        foreach(var peer in tabIndex.Values.ToArray())
-            if(!IsWindow(peer.Session.Handle)||!peer.Session.Valid())RetireClosed(peer);
+        SettlePresentedPlacement();
+        foreach(var peer in tabIndex.Values.ToArray())try{
+            if(!IsWindow(peer.Session.Handle)||!peer.Session.Valid()){RetireClosed(peer);continue;}
+            var group=Group(peer.GroupId);
+            if(group.SelectedTab!=peer.TabId||!Native.IsHungAppWindow(peer.Session.Handle))continue;
+            var replacement=ResponsiveFallback(group,peer.TabId);
+            if(replacement==null)continue;
+            group.SelectedTab=replacement;group.Gesture=null;
+            Native.ShowWindowAsync(peer.Session.Handle,7);
+            Scope.StateRevision++;
+            Log("peer-unresponsive",peer,null,null,"retained lease; selected responsive neighbour");
+            RefreshGroupVisibility();Reflow(null,"peer-unresponsive");Paint();Stack(false,null);Notify("peer-unresponsive");
+        }catch(Exception error){Log("peer-liveness-error",peer,null,null,error.ToString());}
     }
     // Isolated harness only: model a native WM_ENTERSIZEMOVE / HWND geometry /
     // WM_EXITSIZEMOVE sequence without moving the creator's physical cursor.
@@ -694,6 +819,7 @@ public sealed partial class PaneCoordinator : IDisposable {
     static void RestoreSavedWindow(SavedWindow saved,bool allowAdjustedBounds=false){
         var hwnd=new IntPtr(saved.Handle);uint pid;Native.GetWindowThreadProcessId(hwnd,out pid);
         if(pid!=saved.Pid||!WindowSession.SameInstance(saved))return;
+        if(Native.IsHungAppWindow(hwnd)){WindowSession.Restore(saved);return;}
         if(!Native.SetWindowPos(hwnd,new IntPtr((saved.ExStyle&8)!=0?-1:-2),0,0,0,0,0x13))throw new Exception("Cannot restore native topmost state.");
         // Restore before applying the original normal/maximized placement.
         // Otherwise some apps replay their retained pane-sized restore bounds
@@ -712,7 +838,12 @@ public sealed partial class PaneCoordinator : IDisposable {
           (Native.GetWindowLong(hwnd,-20)&8)!=(saved.ExStyle&8))
             throw new Exception("Native window restoration mismatch for HWND "+saved.Handle+": "+new JavaScriptSerializer().Serialize(new{expected=saved.Placement,actual=result,visible=Native.IsWindowVisible(hwnd),expectedVisible=saved.Visible}));
     }
-    static void RestorePeer(PanePeer peer){if(peer.Session.Valid())RestoreSavedWindow(peer.Session.Saved);}
+    static void RestorePeer(PanePeer peer){
+        if(!peer.Session.Valid())return;
+        RemoveProp(peer.Session.Handle,HorizontalResizeProperty);
+        RemoveProp(peer.Session.Handle,HorizontalRequestProperty);
+        RestoreSavedWindow(peer.Session.Saved);
+    }
     public void Release(){
         if(stopped)return;stopped=true;liveness.Stop();liveness.Dispose();
         var failures=new List<Exception>();
