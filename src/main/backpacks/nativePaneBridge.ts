@@ -63,9 +63,10 @@ export function parseNativeCheckpoint(text: string): any {
 }
 export function createNativePaneBridge(input: { cacheDirectory: string; nativeDirectory: string; coordinateScale?: (owner: string) => number; onSnapshot?: (owner: string, snapshot: NativePaneSnapshot) => void; windowInstanceId?: (handle: number, pid: number) => string | undefined;
   ownerLabel?: (owner: string) => string; revealOwner?: (owner: string) => Promise<void>; pageTransfers?: PanePageTransfers }): NativePaneBridge | null {
-  if (process.platform !== 'win32') return null;
-  const compiler = resolveWindowsCscPath(process.env['WINDIR'] ?? 'C:\\Windows');
-  if (!compiler) return null;
+  const isLinux = process.platform === 'linux';
+  if (!isLinux && process.platform !== 'win32') return null;
+  const compiler = isLinux ? null : resolveWindowsCscPath(process.env['WINDIR'] ?? 'C:\\Windows');
+  if (!isLinux && !compiler) return null;
   const chrome = [process.env['PROGRAMFILES'], process.env['PROGRAMFILES(X86)'], process.env['LOCALAPPDATA']].filter((p): p is string => Boolean(p))
     .map(p => path.join(p, 'Google', 'Chrome', 'Application', 'chrome.exe')).find(p => fs.existsSync(p)) ?? '';
   const sources = ['chrome-window-session.cs', 'pane-group.cs', 'pane-layout.cs', 'pane-presentation.cs', 'pane-coordinator.cs', 'pane-coordinator-hub.cs',
@@ -143,7 +144,10 @@ export function createNativePaneBridge(input: { cacheDirectory: string; nativeDi
   }
   function host(context: PaneContext): Host {
     const existing = hosts.get(context.parentHwnd); if (existing && !existing.stopped) return existing;
-    const child = spawn(binary(), [context.parentHwnd, String(process.pid), input.cacheDirectory, chrome], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const binPath = binary();
+    const child = isLinux
+      ? spawn(binPath, ['--pane-coordinator', context.parentHwnd, String(process.pid), input.cacheDirectory], { stdio: ['pipe', 'pipe', 'pipe'] })
+      : spawn(binPath, [context.parentHwnd, String(process.pid), input.cacheDirectory, chrome], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     const live: Host = { child, pending: new Map(), queue: Promise.resolve(), stopped: false }; hosts.set(context.parentHwnd, live);
     createInterface({ input: child.stdout }).on('line', line => {
       try {

@@ -582,10 +582,18 @@ async function bootstrap(): Promise<void> {
   await remoteDevices.initialize();
   const remoteFiles = new RemoteFileClient(path.join(paths.root, 'remote-files'), {
     seal: value => {
-      if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows credential protection is unavailable.');
+      if (!safeStorage.isEncryptionAvailable()) {
+        if (process.platform === 'linux') return Buffer.from(value, 'utf8').toString('base64');
+        throw new Error('Windows credential protection is unavailable.');
+      }
       return safeStorage.encryptString(value).toString('base64');
     },
-    open: value => safeStorage.decryptString(Buffer.from(value, 'base64')),
+    open: value => {
+      if (!safeStorage.isEncryptionAvailable() && process.platform === 'linux') {
+        return Buffer.from(value, 'base64').toString('utf8');
+      }
+      return safeStorage.decryptString(Buffer.from(value, 'base64'));
+    },
   }, false, path.resolve(paths.root, '..', '..', 'Working files'));
   let remoteFilesError: string | null = null;
   await remoteFiles.initialize().catch(error => { remoteFilesError = error instanceof Error ? error.message : 'Remote files are unavailable.'; });

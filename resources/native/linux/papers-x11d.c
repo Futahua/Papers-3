@@ -339,11 +339,196 @@ static int run_helper(x11_ctx_t *ctx) {
     return 0;
 }
 
+
+typedef struct {
+    xcb_window_t win;
+    int32_t x, y, w, h;
+    bool minimized, maximized, placed;
+} saved_win_t;
+
+static saved_win_t *g_saved = NULL;
+static int g_nsaved = 0;
+static xcb_window_t g_host_win = 0;
+static int g_host_w = 0, g_host_h = 0;
+
+static void save_win_if_needed(x11_ctx_t *ctx, xcb_window_t win) {
+    if (!win || win == g_host_win) return;
+    for (int i = 0; i < g_nsaved; i++) if (g_saved[i].win == win) return;
+    win_info_t info;
+    if (!observe_win(ctx, win, &info)) return;
+    saved_win_t *next = realloc(g_saved, (size_t)(g_nsaved + 1) * sizeof(saved_win_t));
+    if (!next) return;
+    g_saved = next;
+    g_saved[g_nsaved++] = (saved_win_t){
+        .win = win, .x = info.x, .y = info.y, .w = info.w, .h = info.h,
+        .minimized = info.minimized, .maximized = info.maximized, .placed = true
+    };
+}
+
+static void restore_one_saved(x11_ctx_t *ctx, const saved_win_t *s) {
+    win_info_t cur;
+    if (!observe_win(ctx, s->win, &cur)) return;
+    ewmh_msg(ctx, s->win, ctx->net_wm_state, 0, ctx->net_wm_state_hidden, 0, 2);
+    xcb_map_window(ctx->c, s->win);
+    xcb_flush(ctx->c);
+    usleep(30000);
+    observe_win(ctx, s->win, &cur);
+    int cw = s->w - cur.fl - cur.fr; if (cw < 50) cw = 50;
+    int ch = s->h - cur.ft - cur.fb; if (ch < 50) ch = 50;
+    uint32_t v[4] = { (uint32_t)s->x, (uint32_t)s->y, (uint32_t)cw, (uint32_t)ch };
+    xcb_configure_window(ctx->c, s->win,
+        XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, v);
+    xcb_flush(ctx->c);
+    usleep(30000);
+    if (s->minimized) {
+        ewmh_msg(ctx, s->win, ctx->wm_change_state, 3, 0, 0, 0);
+        xcb_flush(ctx->c);
+    }
+}
+
+static void restore_all_saved(x11_ctx_t *ctx) {
+    if (g_host_win) {
+        apply_cutouts(ctx, g_host_win, 1, 1, NULL, 0);
+    }
+    for (int i = 0; i < g_nsaved; i++) {
+        if (!g_saved[i].placed) continue;
+        restore_one_saved(ctx, &g_saved[i]);
+    }
+}
+
+static int run_pane_coordinator(x11_ctx_t *ctx, xcb_window_t host_win) {
+    g_host_win = host_win;
+    char line[65536];
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    char scope_key[128] = "default";
+    char binding[128] = "";
+    int vx = 0, vy = 0, vw = 1280, vh = 720;
+    bool visible = true;
+    xcb_window_t attached[64];
+    int n_attached = 0;
+    int selected_idx = -1;
+
+    while (fgets(line, sizeof(line), stdin)) {
+        int has_req = 0; char id_str[128] = {0}, op[64] = {0};
+        has_req = jint(line, "requestId", &has_req) ? 1 : 0;
+        if (jstr(line, "id", id_str, sizeof(id_str))) { /* uuid id */ }
+        else if (jint(line, "requestId", &has_req)) snprintf(id_str, sizeof(id_str), "%d", has_req);
+        if (!jstr(line, "op", op, sizeof(op)) && !jstr(line, "method", op, sizeof(op))) continue;
+
+        jstr(line, "scope", scope_key, sizeof(scope_key));
+        jstr(line, "binding", binding, sizeof(binding));
+
+        if (strcmp(op, "mount") == 0) {
+            const char *rp = strstr(line, "\"rect\"");
+            if (rp) { jint(rp, "x", &vx); jint(rp, "y", &vy); jint(rp, "width", &vw); jint(rp, "height", &vh); }
+            if (g_host_win && vw > 0 && vh > 0) {
+                g_host_w = vw; g_host_h = vh;
+                apply_cutouts(ctx, g_host_win, vw, vh, NULL, 0);
+            }
+            if (id_str[0]) {
+                printf("{\"id\":\"%s\",\"ok\":true,\"snapshot\":{\"binding\":\"%s\",\"bindingGeneration\":1,\"stateRevision\":1,\"geometryRevision\":1,\"viewport\":{\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d},\"tree\":null,\"presented\":%s,\"groups\":[]}}\n",
+                    id_str, binding, vx, vy, vw, vh, visible ? "true" : "false");
+            }
+        } else if (strcmp(op, "attach") == 0) {
+            int h = 0; xcb_window_t w = 0;
+            if (jint(line, "handle", &h) && h > 0) w = (xcb_window_t)h;
+            else { char t[64] = {0}; if (jstr(line, "target", t, sizeof(t))) parse_rid(t, &w); }
+            if (w && n_attached < 64) {
+                save_win_if_needed(ctx, w);
+                int idx = -1;
+                for (int i = 0; i < n_attached; i++) if (attached[i] == w) idx = i;
+                if (idx < 0) { attached[n_attached++] = w; idx = n_attached - 1; }
+                selected_idx = idx;
+                win_info_t info;
+                if (observe_win(ctx, w, &info)) {
+                    ewmh_msg(ctx, w, ctx->net_wm_state, 0, ctx->net_wm_state_hidden, 0, 2);
+                    int cw = vw - info.fl - info.fr; if (cw < 50) cw = 50;
+                    int ch = vh - info.ft - info.fb; if (ch < 50) ch = 50;
+                    uint32_t v[4] = { (uint32_t)vx, (uint32_t)vy, (uint32_t)cw, (uint32_t)ch };
+                    xcb_configure_window(ctx->c, w, XCB_CONFIG_WINDOW_X|XCB_CONFIG_WINDOW_Y|XCB_CONFIG_WINDOW_WIDTH|XCB_CONFIG_WINDOW_HEIGHT, v);
+                    xcb_flush(ctx->c);
+                }
+                if (g_host_win && vw > 0 && vh > 0 && visible) {
+                    rect_t hole = { vx, vy, vx + vw, vy + vh };
+                    apply_cutouts(ctx, g_host_win, vw, vh, &hole, 1);
+                }
+                if (id_str[0]) printf("{\"id\":\"%s\",\"ok\":true,\"tabId\":\"tab-%u\"}\n", id_str, w);
+            } else if (id_str[0]) {
+                printf("{\"id\":\"%s\",\"ok\":false,\"error\":\"invalid window handle\"}\n", id_str);
+            }
+        } else if (strcmp(op, "select") == 0 || strcmp(op, "raise") == 0) {
+            char tid[64] = {0}; xcb_window_t sel = 0;
+            if (jstr(line, "tabId", tid, sizeof(tid))) {
+                for (int i = 0; i < n_attached; i++) {
+                    char buf[32]; snprintf(buf, sizeof(buf), "tab-%u", attached[i]);
+                    if (strcmp(buf, tid) == 0) { sel = attached[i]; selected_idx = i; break; }
+                }
+            }
+            if (!sel && selected_idx >= 0 && selected_idx < n_attached) sel = attached[selected_idx];
+            if (sel && visible) {
+                for (int i = 0; i < n_attached; i++) {
+                    if (attached[i] != sel) ewmh_msg(ctx, attached[i], ctx->wm_change_state, 3, 0, 0, 0);
+                }
+                activate_win(ctx, sel, NULL);
+            }
+            if (id_str[0]) printf("{\"id\":\"%s\",\"ok\":true}\n", id_str);
+        } else if (strcmp(op, "detach") == 0) {
+            char tid[64] = {0}; xcb_window_t dw = 0;
+            if (jstr(line, "tabId", tid, sizeof(tid))) {
+                for (int i = 0; i < n_attached; i++) {
+                    char buf[32]; snprintf(buf, sizeof(buf), "tab-%u", attached[i]);
+                    if (strcmp(buf, tid) == 0) {
+                        dw = attached[i];
+                        for (int j = i; j + 1 < n_attached; j++) attached[j] = attached[j + 1];
+                        n_attached--;
+                        if (selected_idx >= n_attached) selected_idx = n_attached - 1;
+                        break;
+                    }
+                }
+            }
+            if (dw) {
+                for (int i = 0; i < g_nsaved; i++) {
+                    if (g_saved[i].win == dw) {
+                        restore_one_saved(ctx, &g_saved[i]);
+                    }
+                }
+            }
+            if (n_attached == 0 && g_host_win && vw > 0 && vh > 0) {
+                apply_cutouts(ctx, g_host_win, vw, vh, NULL, 0);
+            }
+            if (id_str[0]) printf("{\"id\":\"%s\",\"ok\":true}\n", id_str);
+        } else if (strcmp(op, "present") == 0) {
+            int vis_int = 1;
+            if (strstr(line, "\"visible\":false")) vis_int = 0;
+            visible = vis_int != 0;
+            if (!visible) {
+                if (g_host_win && vw > 0 && vh > 0) apply_cutouts(ctx, g_host_win, vw, vh, NULL, 0);
+                for (int i = 0; i < n_attached; i++) ewmh_msg(ctx, attached[i], ctx->wm_change_state, 3, 0, 0, 0);
+            } else if (n_attached > 0 && g_host_win && vw > 0 && vh > 0) {
+                rect_t hole = { vx, vy, vx + vw, vy + vh };
+                apply_cutouts(ctx, g_host_win, vw, vh, &hole, 1);
+                if (selected_idx >= 0 && selected_idx < n_attached) activate_win(ctx, attached[selected_idx], NULL);
+            }
+            if (id_str[0]) printf("{\"id\":\"%s\",\"ok\":true}\n", id_str);
+        } else if (strcmp(op, "release") == 0 || strcmp(op, "dispose") == 0) {
+            restore_all_saved(ctx);
+            n_attached = 0;
+            if (id_str[0]) printf("{\"id\":\"%s\",\"ok\":true}\n", id_str);
+            if (strcmp(op, "dispose") == 0) break;
+        } else {
+            if (id_str[0]) printf("{\"id\":\"%s\",\"ok\":true}\n", id_str);
+        }
+    }
+    restore_all_saved(ctx);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
     x11_ctx_t ctx; if (!x11_init(&ctx)) { fprintf(stderr, "papers-x11d: X11 connect failed\n"); return 1; }
     int rc = 0;
     if (strcmp(argv[1], "--window-helper") == 0) rc = run_helper(&ctx);
+    else if (strcmp(argv[1], "--pane-coordinator") == 0) rc = run_pane_coordinator(&ctx, argc >= 3 ? (xcb_window_t)strtoul(argv[2], NULL, 0) : 0);
     else if (strcmp(argv[1], "--fg-bridge") == 0 && argc >= 3) {
         if (strcmp(argv[2], "foreground") == 0) printf("%u\n", get_active(&ctx));
         else if (strcmp(argv[2], "is-window") == 0 && argc >= 4) { win_info_t i; rc = observe_win(&ctx, (xcb_window_t)strtoul(argv[3], NULL, 0), &i) ? 0 : 1; }

@@ -136,7 +136,7 @@ export function createAdoptedWindowDock(dependencies: AdoptedWindowDockDependenc
     screen,
     shortcut,
     currentPid = process.pid,
-    accelerator = 'CommandOrControl+Alt+D',
+    accelerator = process.platform === 'linux' ? 'Control+Shift+Alt+D' : 'CommandOrControl+Alt+D',
     followDelayMs = ADOPT_DOCK_FOLLOW_DELAY_MS,
   } = dependencies;
 
