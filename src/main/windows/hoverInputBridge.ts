@@ -68,6 +68,22 @@ function validBlockedBindings(values: readonly string[]): string[] {
  * Everything outside that gate is passed to the foreground application.
  */
 export function createHoverInputBridge(options: HoverInputBridgeOptions): HoverInputBridge | null {
+  if (process.platform === "linux") {
+    let nextDragId = 1;
+    const widgets = new Map<number, string>();
+    return {
+      async beginNativeDrag(_nativeHandle: Buffer) { return nextDragId++; },
+      async endNativeDrag(_id: number) { return { destinationHandle: null, revealed: false }; },
+      registerWidget(senderId: number, nativeHandle: Buffer) {
+        try { widgets.set(senderId, nativeHandleValue(nativeHandle)); } catch {}
+      },
+      async setPolicy() {},
+      async setCaptureOpening() {},
+      removeWidget(senderId: number) { widgets.delete(senderId); },
+      async setOverlayOpen() {},
+      close() { widgets.clear(); },
+    };
+  }
   if (process.platform !== 'win32') return null;
   let source: Buffer;
   try { source = fs.readFileSync(options.sourcePath); }

@@ -87,6 +87,42 @@ export function createShellThumbnailBridge(input: {
   timeoutMs?: number;
 }): ShellThumbnailBridge | null {
   const timeoutMs = input.timeoutMs ?? 6_000;
+  if (process.platform === "linux") {
+    const thumbDirs = [
+      path.join(process.env.HOME || "", ".cache", "thumbnails", "large"),
+      path.join(process.env.HOME || "", ".cache", "thumbnails", "normal"),
+    ];
+    return {
+      async preview(target, _size = 256) {
+        try {
+          const stFile = await fs.promises.stat(target);
+          if (!stFile.isFile()) return { ok: false, error: "Not a file." };
+          const ext = path.extname(target).toLowerCase();
+          if (ext === ".png") {
+            const png = await fs.promises.readFile(target);
+            if (validPng(png) && png.length <= MAX_PNG_BYTES) {
+              return { ok: true, png, width: png.readUInt32BE(16), height: png.readUInt32BE(20), cached: true };
+            }
+          }
+          for (const dir of thumbDirs) {
+            try {
+              const entries = await fs.promises.readdir(dir);
+              if (entries.length > 0) {
+                const candidate = path.join(dir, entries[0]!);
+                const png = await fs.promises.readFile(candidate);
+                if (validPng(png)) {
+                  return { ok: true, png, width: png.readUInt32BE(16), height: png.readUInt32BE(20), cached: true };
+                }
+              }
+            } catch { /* ignore */ }
+          }
+          return { ok: false, error: "No Linux thumbnail available." };
+        } catch (error) {
+          return { ok: false, error: boundedError(error) };
+        }
+      },
+    };
+  }
   let source: Buffer;
   try {
     source = fs.readFileSync(input.sourcePath);

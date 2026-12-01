@@ -966,7 +966,7 @@ async function bootstrap(): Promise<void> {
     chromePane,
     programWindows,
     flowEmbeds: createFlowEmbedExchange({
-      flowDirectory: process.env.APPDATA ? path.join(process.env.APPDATA, 'io.appflowy', 'Flow') : null,
+      flowDirectory: (process.env.APPDATA || (process.env.HOME ? path.join(process.env.HOME, '.config') : '')) ? path.join(process.env.APPDATA || path.join(process.env.HOME!, '.config'), 'io.appflowy', 'Flow') : null,
       storageRoot: path.join(paths.root, 'Workspace files'),
     }),
     resolvePaneWindow: async bindingId => {

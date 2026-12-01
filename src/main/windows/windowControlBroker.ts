@@ -53,6 +53,18 @@ export function createWindowControlBroker(input: {
   let child: ChildProcess | null = null;
   let ready = false;
   let stopped = false;
+  if (process.platform === "linux") {
+    return {
+      get ready() { return true; },
+      sessionId: "linux-x11d",
+      register: async () => true,
+      clear: () => {},
+      group: () => true,
+      onEvent: () => () => {},
+      onShift: () => () => {},
+      stop: () => {},
+    };
+  }
   let restartTimes: number[] = [];
   let retryTimer: NodeJS.Timeout | null = null;
   let generation = 0;

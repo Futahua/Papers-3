@@ -79,7 +79,7 @@ function alive(pid: number): boolean { try { process.kill(pid, 0); return true; 
 
 export function createProgramWindowService(input: { bridge: ChromePaneBridge | null; dataDirectory: string }): ProgramWindowService | null {
   const bridge = input.bridge;
-  if (process.platform !== 'win32' || !bridge?.programOpen) return null;
+  if ((process.platform !== 'win32' && process.platform !== 'linux') || !bridge?.programOpen) return null;
   const known = new Map<string, { handle: number; pid: number; executable: string; target: string }>();
 
   function load(): Map<string, ProgramTemplate> {
@@ -132,8 +132,9 @@ export function createProgramWindowService(input: { bridge: ChromePaneBridge | n
         if (!row || !uuid.test(row.workspaceId) || !uuid.test(row.viewId) || typeof row.live !== 'boolean') throw Error('Invalid Flow page identity.');
         return {workspaceId:row.workspaceId,viewId:row.viewId,live:row.live};
       }).sort((a,b)=>a.viewId.localeCompare(b.viewId));
-      const directory = path.join(process.env.APPDATA || '', 'io.appflowy', 'Flow');
-      if (!process.env.APPDATA) throw Error('Local Flow profile is unavailable.');
+      const baseCfg = process.env.APPDATA || (process.env.HOME ? path.join(process.env.HOME, '.config') : '');
+      const directory = path.join(baseCfg, 'io.appflowy', 'Flow');
+      if (!baseCfg) throw Error('Local Flow profile is unavailable.');
       fs.mkdirSync(directory,{recursive:true});
       const file = path.join(directory,'papers-blob-spaces.json'),text=JSON.stringify({version:1,pages:normalized});
       if (!fs.existsSync(file) || fs.readFileSync(file,'utf8') !== text) { const temp=file+'.tmp';fs.writeFileSync(temp,text,'utf8');fs.renameSync(temp,file); }

@@ -70,7 +70,7 @@ export function createFlowEmbedExchange(input: { flowDirectory: string | null; s
       for (const item of Array.isArray(raw.imports) ? raw.imports.slice(0, MAX_IMPORTS) : []) {
         const requestId = item?.requestId, source = text(item?.path, 1024);
         // Only absolute local paths; WorkspaceFiles rejects anything that is not a regular file.
-        if (identity(requestId) && source && path.win32.isAbsolute(source) && !source.startsWith('\\\\')) imports.push({ requestId, path: source });
+        if (identity(requestId) && source && (path.win32.isAbsolute(source) || path.posix.isAbsolute(source)) && !source.startsWith('\\\\')) imports.push({ requestId, path: source });
       }
       const wants: FlowEmbedWant[] = [];
       for (const item of Array.isArray(raw.wants) ? raw.wants.slice(0, MAX_WANTS) : []) {
@@ -106,7 +106,7 @@ export function createFlowEmbedExchange(input: { flowDirectory: string | null; s
         const local = text(r.path, 1024);
         files[key] = {
           status: r.status,
-          ...(local && path.win32.isAbsolute(local) ? { path: local } : {}),
+          ...(local && (path.win32.isAbsolute(local) || path.posix.isAbsolute(local)) ? { path: local } : {}),
           ...(text(r.name, 220) ? { name: r.name } : {}),
           ...(text(r.message, 300) ? { message: r.message } : {}),
           ...(Number.isSafeInteger(r.retry) ? { retry: r.retry } : {}),

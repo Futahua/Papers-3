@@ -118,6 +118,41 @@ export function createEverythingSearchBridge(input: {
   timeoutMs?: number;
 }): EverythingSearchBridge | null {
   const timeoutMs = input.timeoutMs ?? 10_000;
+  if (process.platform === "linux") {
+    const linuxIdxBin = path.resolve(path.dirname(input.sourcePath), "linux", "papers-indexd");
+    if (!fs.existsSync(linuxIdxBin)) return null;
+    return {
+      search(query, limit) {
+        const boundedLimit = Math.max(1, Math.min(1000, Math.trunc(limit)));
+        return new Promise((resolve) => {
+          execFile(linuxIdxBin, [String(boundedLimit), query], {
+            timeout: timeoutMs,
+            maxBuffer: 8 * 1024 * 1024,
+            encoding: "utf8",
+          }, (error, stdout) => {
+            const text = typeof stdout === "string" ? stdout : "";
+            if (text.trim()) {
+              const parsed = parseOutput(text);
+              if (error && parsed.ok) {
+                resolve({ ...parsed, ok: false, error: boundedError(error) });
+                return;
+              }
+              resolve(parsed);
+              return;
+            }
+            resolve({
+              ok: false,
+              provider: "everything",
+              version: null,
+              total: 0,
+              results: [],
+              error: error ? boundedError(error) : "Linux file index returned no response.",
+            });
+          });
+        });
+      },
+    };
+  }
   let source: Buffer;
   let dll: Buffer;
   try {
