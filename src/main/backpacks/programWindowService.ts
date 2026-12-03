@@ -55,8 +55,27 @@ function run(file: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => execFile(file, args, { windowsHide: true, timeout: 10_000 }, (error, stdout) => error ? reject(error) : resolve(String(stdout))));
 }
 
-/** The command Windows runs for `protocol:` links, reduced to its executable. */
+/** The command the OS runs for `protocol:` links, reduced to its executable. */
 async function protocolExecutable(protocol: string): Promise<string | null> {
+  if (process.platform === 'linux') {
+    const desktop = (await run('xdg-mime', ['query', 'default', `x-scheme-handler/${protocol}`]).catch(() => '')).trim();
+    if (desktop) {
+      const dirs = [
+        process.env.HOME ? path.join(process.env.HOME, '.local', 'share', 'applications') : '',
+        '/usr/local/share/applications',
+        '/usr/share/applications',
+      ].filter(Boolean);
+      for (const dir of dirs) {
+        const file = path.join(dir, desktop);
+        if (!fs.existsSync(file)) continue;
+        const execLine = /^Exec=(.+)$/m.exec(fs.readFileSync(file, 'utf8'))?.[1]?.trim();
+        const exe = execLine && (execLine.startsWith('"') ? execLine.slice(1, execLine.indexOf('"', 1)) : execLine.split(/\s+/)[0]);
+        if (exe && fs.existsSync(exe)) return exe;
+      }
+    }
+    return null;
+  }
+  if (process.platform !== 'win32') return null;
   for (const root of ['HKCU\\Software\\Classes', 'HKLM\\Software\\Classes']) {
     const output = await run('reg', ['query', `${root}\\${protocol}\\shell\\open\\command`, '/ve']).catch(() => '');
     const command = /REG_(?:EXPAND_)?SZ\s+(.+)$/m.exec(output)?.[1]?.trim();
@@ -68,6 +87,22 @@ async function protocolExecutable(protocol: string): Promise<string | null> {
 
 /** The visible top-level window of a process started from `executable`, if one exists. */
 async function findWindow(executable: string): Promise<{ handle: number; pid: number } | null> {
+  if (process.platform === 'linux') {
+    const base = path.basename(executable).toLowerCase();
+    const output = await run('wmctrl', ['-lp']).catch(() => '');
+    for (const line of output.split('\n')) {
+      const m = /^(0x[0-9a-fA-F]+)\s+\S+\s+(\d+)\s+/.exec(line.trim());
+      if (!m) continue;
+      const pid = Number(m[2]);
+      const handle = parseInt(m[1]!, 16);
+      if (!pid || !handle) continue;
+      try {
+        const exe = fs.readlinkSync(`/proc/${pid}/exe`);
+        if (exe === executable || path.basename(exe).toLowerCase() === base) return { pid, handle };
+      } catch { /* process may have exited or belong to another user */ }
+    }
+    return null;
+  }
   const script = `$p=Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:PAPERS_PROGRAM_PATH -and $_.MainWindowHandle -ne 0 } | Select-Object -First 1; if($p){ "$($p.Id) $([int64]$p.MainWindowHandle)" }`;
   const output = await new Promise<string>(resolve => execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
     { windowsHide: true, timeout: 10_000, env: { ...process.env, PAPERS_PROGRAM_PATH: executable } }, (_error, stdout) => resolve(String(stdout ?? ''))));
@@ -112,7 +147,26 @@ export function createProgramWindowService(input: { bridge: ChromePaneBridge | n
     const argument = definition.launch.split('{target}').join(encodeURIComponent(target));
     // A running program receives the link through its own single-instance handoff;
     // otherwise this starts it. Either way it opens the target.
-    spawn(executable, [argument], { detached: true, stdio: 'ignore' }).unref();
+    if (process.platform === 'linux' && definition.id === 'appflowy') {
+      const baseCfg = process.env.XDG_CONFIG_HOME || (process.env.HOME ? path.join(process.env.HOME, '.config') : '');
+      if (baseCfg) {
+        try {
+          const dir = path.join(baseCfg, 'io.appflowy', 'Flow');
+          fs.mkdirSync(dir, { recursive: true });
+          const file = path.join(dir, 'papers-open-target.json');
+          const tmp = `${file}.tmp`;
+          fs.writeFileSync(tmp, JSON.stringify({ target, seq: Date.now() }), 'utf8');
+          fs.renameSync(tmp, file);
+        } catch { /* best-effort Linux target handoff */ }
+      }
+      if (!running) {
+        const existing = await findWindow(executable);
+        if (existing) { known.set(definition.id, { ...existing, executable, target }); return existing; }
+        spawn(executable, [argument], { detached: true, stdio: 'ignore' }).unref();
+      }
+    } else {
+      spawn(executable, [argument], { detached: true, stdio: 'ignore' }).unref();
+    }
     // A docked window may be hidden with its page, so it is not listed as a main window.
     if (running) { running.target = target; return running; }
     const deadline = Date.now() + WINDOW_WAIT_MS;

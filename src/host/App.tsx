@@ -89,15 +89,31 @@ export function App(): React.JSX.Element {
   const surfaceIdRef = useRef<string | null>(null);
   surfaceIdRef.current = surfaceId;
   const [hostErrors, setHostErrors] = useState<HostErrorPayload[]>([]);
+  const [cleanMode, setCleanMode] = useState(false);
   const basicRef = useRef<HTMLDivElement | null>(null);
 
   const refreshBackpacks = useCallback(async () => {
     setBackpacks(await host().backpacks.list());
   }, []);
 
+  const toggleCleanMode = useCallback(() => {
+    const next = !cleanMode;
+    setCleanMode(next);
+    document.documentElement.dataset.cleanMode = String(next);
+    if (next) {
+      setBasicOpen(false);
+      setSidebarOpen(false);
+      setWindowMenuOpen(false);
+    }
+    void host().settings.setCleanMode(next).catch(() => undefined);
+  }, [cleanMode]);
+
   useEffect(() => {
     void host().settings.get().then((settings) => {
       document.documentElement.dataset.transparentWindow = String(settings.transparentWindow);
+      const nextClean = Boolean(settings.cleanMode);
+      setCleanMode(nextClean);
+      document.documentElement.dataset.cleanMode = String(nextClean);
     }).catch(() => undefined);
   }, [hydrationReady]);
 
@@ -232,6 +248,22 @@ export function App(): React.JSX.Element {
           : project));
       }),
       bridge.events.onHostError((e) => setHostErrors((prev) => [...prev, e])),
+      bridge.events.onCleanModeChanged(({ enabled }) => {
+        const next = Boolean(enabled);
+        setCleanMode(next);
+        document.documentElement.dataset.cleanMode = String(next);
+        if (next) {
+          setBasicOpen(false);
+          setSidebarOpen(false);
+          setWindowMenuOpen(false);
+        }
+        requestAnimationFrame(() => {
+          window.dispatchEvent(new Event('resize'));
+        });
+        window.setTimeout(() => {
+          window.dispatchEvent(new Event('resize'));
+        }, 60);
+      }),
     ];
     void bridge.layout.hydrateStartupWorkspace()
       .catch((caught) => setHostErrors((previous) => [...previous, {
@@ -478,7 +510,7 @@ export function App(): React.JSX.Element {
   };
 
   return (
-    <div className={`app${sidebarOpen ? ' backpack-sidebar-open' : ''}${openProjects.length > 0 && entered !== null && projectUrl !== null ? ' workspace-title-tabs' : ''}`}>
+    <div className={`app${cleanMode ? ' clean-mode' : ''}${sidebarOpen ? ' backpack-sidebar-open' : ''}${openProjects.length > 0 && entered !== null && projectUrl !== null ? ' workspace-title-tabs' : ''}`}>
       {/* Host controls share the workspace tab row. In Basic views the same
           controls retain their ordinary draggable title strip. Native window
           controls are painted by the OS in the reserved top-right inset. */}
@@ -503,6 +535,7 @@ export function App(): React.JSX.Element {
             {VIEW_LABEL[view]}
           </button>
           {sidebarOpen && <BackpackSidebar list={backpacks} activeId={entered} onEnter={enterBackpack} onSettings={() => goto('settings')}
+            cleanMode={cleanMode} onToggleCleanMode={toggleCleanMode}
             onMouseEnter={cancelSidebarClose} onMouseLeave={scheduleSidebarClose} onReload={reloadPapers} reloading={reloading} reloadError={reloadError} onDiscardDeadWindows={discardDeadWindows} cleaning={cleaning} />}
           {basicOpen && (
             <div id="basic-menu" className="basic-menu" role="menu">
@@ -529,6 +562,18 @@ export function App(): React.JSX.Element {
                   <strong>Settings</strong>
                   <small>Papers application settings.</small>
                 </span>
+              </button>
+              <button
+                className={`basic-row${cleanMode ? ' active' : ''}`}
+                role="menuitem"
+                onClick={toggleCleanMode}
+              >
+                <span className="glyph">▢</span>
+                <span className="copy">
+                  <strong>Clean mode</strong>
+                  <small>Hide the top strip and window controls across all windows.</small>
+                </span>
+                <span className="row-value">F11</span>
               </button>
               <button className="basic-row" role="menuitem" disabled={reloading} onClick={reloadPapers}><span className="glyph">↻</span><span className="copy"><strong>{reloading?'Saving and reloading…':'Reload Papers'}</strong><small>Keep your pages and layouts.</small></span></button>
               <button className="basic-row" role="menuitem" disabled={cleaning||reloading} onClick={discardDeadWindows}><span className="glyph">×</span><span className="copy"><strong>{cleaning?'Cleaning…':'Discard dead windows'}</strong><small>Remove unavailable tabs. Keep panes and their sizes.</small></span></button>
@@ -561,8 +606,41 @@ export function App(): React.JSX.Element {
           >
             ⊞
           </button>
-          {/* Reserved inset the OS paints the native min/maximize/close over. */}
-          <div className="titlebar-window-controls" aria-hidden="true" />
+          <div className="titlebar-window-controls">
+            <button
+              type="button"
+              className="titlebar-window-control"
+              aria-label="Minimize"
+              title="Minimize"
+              onClick={() => void host().app.windowControl('minimize')}
+            >
+              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                <path d="M1 5.5h8" stroke="currentColor" strokeWidth="1.1" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="titlebar-window-control"
+              aria-label="Maximize"
+              title="Maximize"
+              onClick={() => void host().app.windowControl('toggle-maximize')}
+            >
+              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                <rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor" strokeWidth="1.1" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="titlebar-window-control titlebar-window-control-close"
+              aria-label="Close"
+              title="Close"
+              onClick={() => void host().app.windowControl('close')}
+            >
+              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                <path d="M1.5 1.5l7 7M8.5 1.5l-7 7" stroke="currentColor" strokeWidth="1.1" />
+              </svg>
+            </button>
+          </div>
         </div>
       </header>
 
@@ -573,6 +651,7 @@ export function App(): React.JSX.Element {
 
       {openProjects.length > 0 && entered !== null && projectUrl !== null && (
         <WorkspaceDock
+          cleanMode={cleanMode}
           projects={openProjects}
           topology={workspaceTopology}
           activeSurfaceId={surfaceId}

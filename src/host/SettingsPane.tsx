@@ -176,6 +176,7 @@ function ThisBuildCard(): React.JSX.Element {
 
 export function SettingsPane(): React.JSX.Element {
   const [transparentWindow, setTransparentWindow] = React.useState(false);
+  const [cleanMode, setCleanMode] = React.useState(false);
   const [settingsLoaded, setSettingsLoaded] = React.useState(false);
   const [windowBounds, setWindowBounds] = React.useState<
     { x: number; y: number; width: number; height: number } | null
@@ -185,16 +186,28 @@ export function SettingsPane(): React.JSX.Element {
   React.useEffect(() => {
     void host().settings.get().then((settings) => {
       setTransparentWindow(settings.transparentWindow);
+      setCleanMode(Boolean(settings.cleanMode));
       setWindowBounds(settings.windowBounds ?? null);
       document.documentElement.dataset.transparentWindow = String(settings.transparentWindow);
+      document.documentElement.dataset.cleanMode = String(Boolean(settings.cleanMode));
       setSettingsLoaded(true);
     }).catch(() => setSettingsLoaded(true));
+    return host().events.onCleanModeChanged(({ enabled }) => {
+      setCleanMode(Boolean(enabled));
+      document.documentElement.dataset.cleanMode = String(Boolean(enabled));
+    });
   }, []);
 
   const changeTransparency = (enabled: boolean): void => {
     setTransparentWindow(enabled);
     document.documentElement.dataset.transparentWindow = String(enabled);
     void host().settings.setTransparentWindow(enabled);
+  };
+
+  const changeCleanMode = (enabled: boolean): void => {
+    setCleanMode(enabled);
+    document.documentElement.dataset.cleanMode = String(enabled);
+    void host().settings.setCleanMode(enabled);
   };
 
   const saveWindowSize = (): void => {
@@ -239,6 +252,16 @@ export function SettingsPane(): React.JSX.Element {
               <span>Transparent window</span>
             </label>
             <small>Shows the desktop through Papers and unpainted Backpack pages. Restart Papers for this choice to take effect.</small>
+            <label className="settings-toggle" style={{ marginTop: 8 }}>
+              <input
+                type="checkbox"
+                checked={cleanMode}
+                disabled={!settingsLoaded}
+                onChange={(event) => changeCleanMode(event.target.checked)}
+              />
+              <span>Clean mode (F11)</span>
+            </label>
+            <small>Hides the top Papers strip and window controls across all active Papers windows. Double-click blank space in any pane tab strip (or press F11) to toggle.</small>
           </div>
 
           <div className="settings-card">

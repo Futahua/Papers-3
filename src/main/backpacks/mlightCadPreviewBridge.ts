@@ -1,5 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { promises as fs, readFileSync, readdirSync, statSync } from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 
 import { getOrCreateDerivedArtifact, getOrCreateSourceSnapshot } from './derivedPreviewCache';
@@ -34,6 +35,17 @@ function isDirectory(target: string): boolean {
 function findNode(): string | null {
   const explicit = process.env['PAPERS_NODE_EXE'];
   if (explicit && isFile(explicit)) return explicit;
+  if (process.platform !== 'win32') {
+    for (const candidate of ['/usr/bin/node', '/usr/local/bin/node']) {
+      if (isFile(candidate)) return candidate;
+    }
+    try {
+      const first = execFileSync('which', ['node'], { encoding: 'utf8', timeout: 2_000 }).trim();
+      return first && isFile(first) ? first : null;
+    } catch {
+      return null;
+    }
+  }
   const standard = 'C:\\Program Files\\nodejs\\node.exe';
   if (isFile(standard)) return standard;
   try {
@@ -53,6 +65,7 @@ function findInstallationRoot(explicit?: string): string | null {
     explicit,
     process.env['PAPERS_MLIGHTCAD_PREVIEW_ROOT'],
     DEFAULT_ROOT,
+    path.join(os.homedir(), 'programs', 'MLightCADPreview'),
     // Beside the Papers installation (<root>\App\Papers.exe -> <root>\Tools\MLightCADPreview), so a
     // computer without that drive (LapDog) finds its copy too.
     path.resolve(path.dirname(process.execPath), '..', 'Tools', 'MLightCADPreview'),
@@ -70,6 +83,7 @@ function findPlaywrightRoot(installationRoot: string, explicit?: string): string
     explicit,
     process.env['PLAYWRIGHT_BROWSERS_PATH'],
     path.join(installationRoot, 'ms-playwright'),
+    ...(process.platform !== 'win32' ? [path.join(os.homedir(), '.cache', 'ms-playwright')] : []),
   ].filter((item): item is string => Boolean(item));
   for (const candidate of candidates) {
     if (!isDirectory(candidate)) continue;
@@ -118,8 +132,11 @@ export function createMlightCadPreviewBridge(input: {
   const playwrightRoot = findPlaywrightRoot(installationRoot, input.playwrightRoot);
   // Never let Playwright silently fall back to its default per-user cache; an explicit folder (the
   // environment's, or ms-playwright beside the installation) is required, on any drive (LapDog has only C:).
-  const defaultCache = path.join(process.env['LOCALAPPDATA'] ?? '', 'ms-playwright').toLowerCase();
-  if (!playwrightRoot || path.resolve(playwrightRoot).toLowerCase() === path.resolve(defaultCache)) return null;
+  if (!playwrightRoot) return null;
+  if (process.platform === 'win32') {
+    const defaultCache = path.join(process.env['LOCALAPPDATA'] ?? '', 'ms-playwright').toLowerCase();
+    if (path.resolve(playwrightRoot).toLowerCase() === path.resolve(defaultCache)) return null;
+  }
 
   const packageRoot = path.join(installationRoot, 'node_modules', '@mlightcad', 'cad-simple-viewer-cli');
   const cli = path.join(packageRoot, 'dist', 'cli.js');
@@ -167,12 +184,16 @@ export function createMlightCadPreviewBridge(input: {
                     env: {
                       ...process.env,
                       PLAYWRIGHT_BROWSERS_PATH: playwrightRoot,
-                      TEMP: process.env['TEMP']?.toUpperCase().startsWith('D:\\')
-                        ? process.env['TEMP']
-                        : path.dirname(installationRoot),
-                      TMP: process.env['TMP']?.toUpperCase().startsWith('D:\\')
-                        ? process.env['TMP']
-                        : path.dirname(installationRoot),
+                      ...(process.platform === 'win32'
+                        ? {
+                            TEMP: process.env['TEMP']?.toUpperCase().startsWith('D:\\')
+                              ? process.env['TEMP']
+                              : path.dirname(installationRoot),
+                            TMP: process.env['TMP']?.toUpperCase().startsWith('D:\\')
+                              ? process.env['TMP']
+                              : path.dirname(installationRoot),
+                          }
+                        : {}),
                     },
                   },
                   (error, stdout, stderr) => {

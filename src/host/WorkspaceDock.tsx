@@ -137,21 +137,34 @@ const resolveWorkspaceDropPosition: PositionResolver = {
 function WorkspacePanel(props: IDockviewPanelProps<WorkspacePanelParams>): React.JSX.Element {
   const { params, api } = props;
   const [visible, setVisible] = useState(api.isVisible);
+  const [anchorElement, setAnchorElement] = useState<HTMLElement | null>(null);
   useEffect(() => {
+    const resolveAnchor = (): HTMLElement | null =>
+      api.group?.element?.querySelector<HTMLElement>(':scope > .dv-content-container') ?? null;
     setVisible(api.isVisible);
-    const disposable = api.onDidVisibilityChange((event) => setVisible(event.isVisible));
-    return () => disposable.dispose();
+    setAnchorElement(resolveAnchor());
+    const visSub = api.onDidVisibilityChange((event) => {
+      setVisible(event.isVisible);
+      setAnchorElement(resolveAnchor());
+    });
+    const grpSub = api.onDidGroupChange(() => setAnchorElement(resolveAnchor()));
+    return () => {
+      visSub.dispose();
+      grpSub.dispose();
+    };
   }, [api]);
   return (
     <BackpackProjectFrame
       url={params.url}
       surfaceId={params.surfaceId}
       visible={visible}
+      anchorElement={anchorElement}
     />
   );
 }
 
 export function WorkspaceDock(props: {
+  cleanMode?: boolean;
   projects: OpenWorkspaceProject[];
   topology: WorkspaceTopologyV1;
   activeSurfaceId: string | null;
@@ -168,7 +181,7 @@ export function WorkspaceDock(props: {
     rootWeights?: number[];
   }) => void;
 }): React.JSX.Element {
-  const { projects: allProjects, topology: fullTopology, activeSurfaceId, onActivate, onClose, onSplit, onMove, onOverlayActiveChange, splitNotice, onCommitLayout,
+  const { cleanMode = false, projects: allProjects, topology: fullTopology, activeSurfaceId, onActivate, onClose, onSplit, onMove, onOverlayActiveChange, splitNotice, onCommitLayout,
     interactionDisabled = false } = props;
   const topology = useMemo(() => outerDeviceTopology(fullTopology), [fullTopology]);
   const projects = useMemo(() => allProjects.filter(project => topology.surfaces.some(surface => surface.surfaceId === project.surfaceId)), [allProjects, topology]);
@@ -210,6 +223,37 @@ export function WorkspaceDock(props: {
     schedule();
     return () => { sizes.disconnect(); structure.disconnect(); if (frame) cancelAnimationFrame(frame); };
   }, []);
+
+  useEffect(() => {
+    const syncLayout = () => {
+      const api = apiRef.current;
+      const root = workspaceRef.current;
+      if (!api || !root) return;
+      const rect = root.getBoundingClientRect();
+      const w = Math.round(rect.width);
+      const h = Math.round(rect.height);
+      if (w > 1 && h > 1) {
+        // Dockview short-circuits layout(w, h) when dimensions are unchanged,
+        // leaving .dv-render-overlay pinned at its stale PositionCache rect
+        // after .workspace-window-header toggles display:none <-> flex.
+        // A 1px layout bounce forces Dockview to invalidate PositionCache and
+        // reposition every .dv-render-overlay to match .dv-content-container.
+        api.layout(w, h - 1, true);
+        api.layout(w, h, true);
+      }
+      const internal = api as unknown as {
+        component?: { overlayRenderContainer?: { updateAllPositions?: () => void } };
+      };
+      internal.component?.overlayRenderContainer?.updateAllPositions?.();
+      window.dispatchEvent(new Event('resize'));
+    };
+    const frame = requestAnimationFrame(syncLayout);
+    const timer = window.setTimeout(syncLayout, 50);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+    };
+  }, [cleanMode]);
 
   const reconciliationFeedback = useRef(createWorkspaceReconciliationFeedbackGate());
   const pendingTabClick = useRef<string | null>(null);

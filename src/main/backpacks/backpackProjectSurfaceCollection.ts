@@ -218,6 +218,10 @@ export class BackpackProjectSurfaceCollection {
     for (const runtime of this.runtimes.values()) runtime.fit();
   }
 
+  uncoverTitlebar(titlebarHeight = 40): void {
+    for (const runtime of this.runtimes.values()) runtime.uncoverTitlebar(titlebarHeight);
+  }
+
   /** Restore native project surfaces above a temporarily raised host view. */
   raisePresented(): void {
     for (const runtime of this.runtimes.values()) runtime.raise();

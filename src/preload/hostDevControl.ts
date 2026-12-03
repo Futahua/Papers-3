@@ -56,6 +56,8 @@ const api = {
     adoptPage: (surfaceId:string) => ipcRenderer.invoke('host:pages:adopt',surfaceId),
     detachPage: (surfaceId:string) => ipcRenderer.invoke('host:pages:detach',surfaceId),
     showPage: (key:string) => ipcRenderer.invoke('host:pages:show',key),
+    windowControl: (action: 'minimize' | 'toggle-maximize' | 'close') =>
+      ipcRenderer.invoke('host:app:window-control', action),
   },
 
   backpacks: {
@@ -131,6 +133,8 @@ const api = {
     get: () => ipcRenderer.invoke('host:settings:get'),
     setTransparentWindow: (enabled: boolean) =>
       ipcRenderer.invoke('host:settings:set-transparent-window', enabled),
+    setCleanMode: (enabled: boolean) =>
+      ipcRenderer.invoke('host:settings:set-clean-mode', enabled),
     saveWindowBounds: () => ipcRenderer.invoke('host:settings:save-window-bounds'),
     clearWindowBounds: () => ipcRenderer.invoke('host:settings:clear-window-bounds'),
   },
@@ -163,6 +167,7 @@ const api = {
     onMoveRejected: subscribe('host:event:move-rejected'),
     onHostError: subscribe('host:event:host-error'),
     onUpdateStatus: subscribe('host:event:update-status'),
+    onCleanModeChanged: subscribe('host:event:clean-mode-changed'),
   },
 };
 

@@ -40,15 +40,17 @@ export interface ChromePaneBridge {
   dispose(): void;
 }
 export function createChromePaneBridge(input: { cacheDirectory: string; nativeDirectory: string; coordinateScale?: (owner: string) => number; onLayout?: (owner: string, rect: LayoutRect) => void; onTabs?: (owner: string, tabs: PaneWindowTab[]) => void; onSnapshot?: (owner: string, snapshot: NativePaneSnapshot) => void; windowInstanceId?: (handle: number, pid: number) => string | undefined; ownerLabel?: (owner: string) => string; revealOwner?: (owner: string) => Promise<void>; pageTransfers?: PanePageTransfers }): ChromePaneBridge | null {
-  if (process.platform !== 'win32') return null;
-  const chrome = [process.env['PROGRAMFILES'], process.env['PROGRAMFILES(X86)'], process.env['LOCALAPPDATA']]
-    .filter((v): v is string => Boolean(v)).map(v => path.join(v, 'Google', 'Chrome', 'Application', 'chrome.exe')).find(v => fs.existsSync(v));
-  const compiler = resolveWindowsCscPath(process.env['WINDIR'] ?? 'C:\\Windows');
-  if (!chrome || !compiler) return null;
+  const isLinux = process.platform === 'linux';
+  if (!isLinux && process.platform !== 'win32') return null;
+  const chrome = isLinux ? '' : ([process.env['PROGRAMFILES'], process.env['PROGRAMFILES(X86)'], process.env['LOCALAPPDATA']]
+    .filter((v): v is string => Boolean(v)).map(v => path.join(v, 'Google', 'Chrome', 'Application', 'chrome.exe')).find(v => fs.existsSync(v)) ?? '');
+  const compiler = isLinux ? null : resolveWindowsCscPath(process.env['WINDIR'] ?? 'C:\\Windows');
+  if (!isLinux && (!chrome || !compiler)) return null;
   const sources = ['chrome-pane-host.cs', 'chrome-window-session.cs'].map(f => path.join(input.nativeDirectory, f));
   const executable = path.join(input.cacheDirectory, 'chrome-pane-host.exe');
   const stamp = executable + '.stamp';
   const ensureBinary = (): void => {
+    if (isLinux || !compiler) throw new Error('Legacy Windows chrome-pane-host is unavailable on Linux.');
     const hash = createHash('sha256'); for (const source of sources) hash.update(fs.readFileSync(source));
     const digest = hash.digest('hex');
     if (fs.existsSync(executable) && fs.existsSync(stamp) && fs.readFileSync(stamp, 'utf8') === digest) return;
@@ -58,6 +60,7 @@ export function createChromePaneBridge(input: { cacheDirectory: string; nativeDi
     fs.writeFileSync(stamp, digest);
   };
   const coordinator = createNativePaneBridge({ cacheDirectory: input.cacheDirectory, nativeDirectory: input.nativeDirectory, coordinateScale: input.coordinateScale, onSnapshot: input.onSnapshot, windowInstanceId: input.windowInstanceId, ownerLabel:input.ownerLabel,revealOwner:input.revealOwner,pageTransfers:input.pageTransfers });
+  if (isLinux && !coordinator) return null;
   const nativeGroup = (owner: string, tab: string): string => coordinator?.snapshot(owner)?.groups.find(g => g.tabs.some(t => t.id === tab))?.id ?? 'main';
   const owners = new Map<string, Live>();
   const viewLayouts = new Map<string, { context: LayoutHostContext; rect: LayoutRect }>();

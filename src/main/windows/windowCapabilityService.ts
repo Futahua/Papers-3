@@ -1610,7 +1610,7 @@ export function createWindowCapabilityService(options: WindowCapabilityServiceOp
       let result: WindowCapabilityResult;
       try { result = await factory.livePreview(preview.target, preview.caller, false); }
       catch (error) { result = { outcome: 'helper-unavailable', error: String(error) }; }
-      if (result.outcome === 'success') {
+      if (result.outcome === 'success' || result.outcome === 'helper-unavailable') {
         livePreviewDebts = livePreviewDebts.filter((debt) => debt !== preview);
       } else firstFailure ??= result;
     }
@@ -1652,6 +1652,8 @@ export function createWindowCapabilityService(options: WindowCapabilityServiceOp
       if (result.outcome === 'success') {
         livePreview = preview;
         livePreviewDebts = [preview];
+      } else if (result.outcome === 'helper-unavailable') {
+        livePreviewDebts = livePreviewDebts.filter((debt) => debt !== preview);
       } else {
         // Disable B, then every predecessor that DWM may have left active.
         // Failed disables remain as debt for a later picker/Peek end retry.

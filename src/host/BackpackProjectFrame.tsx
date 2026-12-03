@@ -14,8 +14,11 @@ export function BackpackProjectFrame(props: {
   surfaceId: string | null;
   visible?: boolean;
   occluded?: boolean;
+  /** Dockview group's .dv-content-container — always reflects live header
+   * visibility even when Dockview's .dv-render-overlay PositionCache is stale. */
+  anchorElement?: HTMLElement | null;
 }): React.JSX.Element {
-  const { url, surfaceId, visible = true, occluded = false } = props;
+  const { url, surfaceId, visible = true, occluded = false, anchorElement = null } = props;
   const frameRef = useRef<HTMLElement | null>(null);
   const occludedRef = useRef(occluded);
   occludedRef.current = occluded;
@@ -35,25 +38,30 @@ export function BackpackProjectFrame(props: {
       return () => { void host().backpackProject.hideSurface(surfaceId); };
     }
     const syncBounds = (): void => {
-      const rect = frame.getBoundingClientRect();
+      const target = anchorElement && anchorElement.isConnected ? anchorElement : frame;
+      const rect = target.getBoundingClientRect();
+      const splitInset = target === anchorElement && Boolean(target.closest('.workspace-dock[data-split]')) ? 4 : 0;
       void host().backpackProject.setSurfaceBounds(surfaceId, {
-        x: Math.max(0, Math.round(rect.x)),
-        y: Math.max(0, Math.round(rect.y)),
-        width: occludedRef.current ? 0 : Math.max(0, Math.round(rect.width)),
-        height: occludedRef.current ? 0 : Math.max(0, Math.round(rect.height)),
+        x: Math.max(0, Math.round(rect.x + splitInset)),
+        y: Math.max(0, Math.round(rect.y + splitInset)),
+        width: occludedRef.current ? 0 : Math.max(0, Math.round(rect.width - splitInset * 2)),
+        height: occludedRef.current ? 0 : Math.max(0, Math.round(rect.height - splitInset * 2)),
       });
     };
     syncBoundsRef.current = syncBounds;
     syncBounds();
     const observer = new ResizeObserver(syncBounds);
     observer.observe(frame);
+    if (anchorElement && anchorElement !== frame) observer.observe(anchorElement);
+    window.addEventListener('resize', syncBounds);
     void host().backpackProject.showSurface(surfaceId, url, true).then(syncBounds);
     return () => {
+      window.removeEventListener('resize', syncBounds);
       observer.disconnect();
       syncBoundsRef.current = null;
       void host().backpackProject.hideSurface(surfaceId);
     };
-  }, [surfaceId, url, visible]);
+  }, [surfaceId, url, visible, anchorElement]);
 
   useLayoutEffect(() => { syncBoundsRef.current?.(); }, [occluded]);
 

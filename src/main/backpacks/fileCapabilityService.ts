@@ -744,10 +744,18 @@ export function resolveDirectoryOpusRtPath(): string | null {
 }
 
 export function resolveLibreOfficePath(): string | null {
-  const candidates = [
-    path.join(process.env['ProgramFiles'] ?? 'C:\\Program Files', 'LibreOffice', 'program', 'soffice.exe'),
-    path.join(process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)', 'LibreOffice', 'program', 'soffice.exe'),
-  ];
+  const candidates = process.platform === 'win32'
+    ? [
+        path.join(process.env['ProgramFiles'] ?? 'C:\\Program Files', 'LibreOffice', 'program', 'soffice.exe'),
+        path.join(process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)', 'LibreOffice', 'program', 'soffice.exe'),
+      ]
+    : [
+        '/usr/bin/soffice',
+        '/usr/bin/libreoffice',
+        '/usr/local/bin/soffice',
+        '/usr/local/bin/libreoffice',
+        '/snap/bin/libreoffice',
+      ];
   for (const candidate of candidates) {
     try {
       if (statSync(candidate).isFile()) return candidate;
@@ -775,7 +783,24 @@ async function operationViaOpus(
   if (operation === 'copy' || operation === 'move') {
     const sources = pathList(params.paths);
     const destination = absolutePath(params.destination, 'destination');
-    if (!deps.dopusrtPath) return { ok: false, code: 'DOPUS_UNAVAILABLE', message: 'Directory Opus is unavailable.' };
+    if (!deps.dopusrtPath) {
+      if (process.platform === 'win32') return { ok: false, code: 'DOPUS_UNAVAILABLE', message: 'Directory Opus is unavailable.' };
+      for (const source of sources) {
+        const dest = path.join(destination, path.basename(source));
+        if (operation === 'copy') {
+          await fs.cp(source, dest, { recursive: true, force: params.neverOverwrite !== true, errorOnExist: params.neverOverwrite === true });
+        } else {
+          try { await fs.rename(source, dest); }
+          catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code === 'EXDEV') {
+              await fs.cp(source, dest, { recursive: true, force: params.neverOverwrite !== true });
+              await fs.rm(source, { recursive: true, force: true });
+            } else throw err;
+          }
+        }
+      }
+      return { ok: true, provider: 'native-fs', operation };
+    }
     const command = ['Copy', ...sources];
     if (operation === 'move') command.push('MOVE');
     command.push('TO', destination, params.neverOverwrite === true ? 'WHENEXISTS=skip' : 'WHENEXISTS=ask');
@@ -786,7 +811,12 @@ async function operationViaOpus(
   if (operation === 'rename') {
     const target = absolutePath(params.path);
     const newName = safeName(params.newName);
-    if (!deps.dopusrtPath) return { ok: false, code: 'DOPUS_UNAVAILABLE', message: 'Directory Opus is unavailable.' };
+    if (!deps.dopusrtPath) {
+      if (process.platform === 'win32') return { ok: false, code: 'DOPUS_UNAVAILABLE', message: 'Directory Opus is unavailable.' };
+      const dest = path.join(path.dirname(target), newName);
+      await fs.rename(target, dest);
+      return { ok: true, provider: 'native-fs', operation, path: dest };
+    }
     await runOpus(deps.dopusrtPath, ['Rename', target, 'TO', newName, params.neverOverwrite === true ? 'WHENEXISTS=skip' : 'WHENEXISTS=ask']);
     return {
       ok: true,
@@ -920,6 +950,8 @@ export function createFileCapabilityService(deps: FileCapabilityDeps): {
                 officeEditor: Boolean(deps.officeEditor),
                 directoryOpus: Boolean(deps.dopusrtPath),
                 libreOffice: Boolean(deps.libreOfficePath),
+                platform: process.platform,
+                homeDir: os.homedir(),
               },
             };
           case 'stat':

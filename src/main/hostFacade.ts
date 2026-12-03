@@ -206,8 +206,10 @@ export interface FacadeDeps {
   paths: PapersPaths;
   /** Repaint the native window-controls overlay to match the active theme. */
   setTitleBarOverlay: (senderId: number, color: string, symbolColor: string) => void;
+  windowControl?: (senderId: number, action: 'minimize' | 'toggle-maximize' | 'close') => void;
   getSettings: () => unknown;
   setTransparentWindow: (enabled: boolean) => Promise<void>;
+  setCleanMode?: (enabled: boolean) => Promise<boolean>;
   /** Capture the window's current rectangle as the restore-on-launch preset. */
   saveWindowBounds: (senderId: number) => Promise<{ x: number; y: number; width: number; height: number } | null>;
   /** Forget the preset so Papers reopens at its default size. */
@@ -1415,12 +1417,20 @@ export class PapersHostFacade implements HostFacade, PermissionPrompter {
     this.deps.setTitleBarOverlay(senderId, color, symbolColor);
   }
 
+  windowControl(senderId: number, action: 'minimize' | 'toggle-maximize' | 'close'): void {
+    this.deps.windowControl?.(senderId, action);
+  }
+
   getSettings(): unknown {
     return this.deps.getSettings();
   }
 
   setTransparentWindow(enabled: boolean): Promise<void> {
     return this.deps.setTransparentWindow(enabled);
+  }
+
+  async setCleanMode(enabled: boolean): Promise<boolean> {
+    return (await this.deps.setCleanMode?.(enabled)) ?? enabled;
   }
 
   saveWindowBounds(senderId: number): Promise<{ x: number; y: number; width: number; height: number } | null> {

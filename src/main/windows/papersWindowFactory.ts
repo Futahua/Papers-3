@@ -47,7 +47,6 @@ export function createPapersWindow(options: PapersWindowFactoryOptions): PapersW
     backgroundColor: options.transparent ? TRANSPARENT_SURFACE_COLOR : '#efede7',
     ...(options.appIcon ? { icon: options.appIcon } : {}),
     titleBarStyle: 'hidden',
-    titleBarOverlay: { color: '#efede7', symbolColor: '#20201e', height: TITLE_BAR_HEIGHT },
   });
 
   const hostView = new WebContentsView({

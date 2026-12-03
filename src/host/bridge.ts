@@ -97,6 +97,7 @@ interface HostBridge {
     windowDragState():Promise<{sourceId:number;key?:string}|null>;
     swapWindow(sourceId:number,commit:boolean):Promise<{ok:boolean;error?:string}>;
     dropSavedPage(key:string,groupId:string,side:string,commit:boolean):Promise<{ok:boolean;error?:string}>;
+    windowControl(action: 'minimize' | 'toggle-maximize' | 'close'): Promise<void>;
   };
   backpacks: {
     list(): Promise<BackpacksList>;
@@ -167,9 +168,11 @@ interface HostBridge {
   settings: {
     get(): Promise<{
       transparentWindow: boolean;
+      cleanMode?: boolean;
       windowBounds?: { x: number; y: number; width: number; height: number };
     }>;
     setTransparentWindow(enabled: boolean): Promise<void>;
+    setCleanMode(enabled: boolean): Promise<boolean>;
     saveWindowBounds(): Promise<{ x: number; y: number; width: number; height: number } | null>;
     clearWindowBounds(): Promise<void>;
   };
@@ -227,6 +230,7 @@ interface HostBridge {
     onMoveRejected(cb:(item:{key?:string;surfaceId?:string;window?:boolean})=>void):()=>void;
     onHostError(cb: (p: HostErrorPayload) => void): () => void;
     onUpdateStatus(cb: (p: UpdateState) => void): () => void;
+    onCleanModeChanged(cb: (p: { enabled: boolean }) => void): () => void;
   };
 }
 

@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createInterface } from 'node:readline';
 import { resolveWindowsCscPath } from '../windows/foregroundBridge';
+import { createLinuxPaneCoordinator, type LinuxPaneCoordinator } from './linuxPaneCoordinator';
 
 export interface PaneRect { x: number; y: number; width: number; height: number; rightInset?: number; bottomInset?: number }
 export interface PaneContext { ownerKey: string; parentHwnd: string; paneGroup?: string; layoutKey?: string; surfaceBounds: PaneRect }
@@ -23,7 +24,7 @@ export interface PanePageTransfers {
 }
 export interface PaneWindowOwnership { transferId: string; label: string; samePage: boolean }
 interface Scope { key: string; token: string; context: PaneContext; rect: PaneRect; headerHeight: number; host: Host; snapshot?: NativePaneSnapshot; removedDocuments?: string[] }
-interface Host { child: ChildProcessWithoutNullStreams; queue: Promise<unknown>; stopped: boolean;
+interface Host { child?: ChildProcessWithoutNullStreams; linuxCoordinator?: LinuxPaneCoordinator; queue: Promise<unknown>; stopped: boolean;
   pending: Map<string, { resolve: (reply: PaneReply) => void; timer: ReturnType<typeof setTimeout> }> }
 export interface NativePaneBridge {
   discardDeadWindows():Promise<number>;
@@ -144,10 +145,21 @@ export function createNativePaneBridge(input: { cacheDirectory: string; nativeDi
   }
   function host(context: PaneContext): Host {
     const existing = hosts.get(context.parentHwnd); if (existing && !existing.stopped) return existing;
+    if (isLinux) {
+      const live: Host = {
+        pending: new Map(),
+        queue: Promise.resolve(),
+        stopped: false,
+      };
+      live.linuxCoordinator = createLinuxPaneCoordinator(context.parentHwnd, input.cacheDirectory, (scopeKey, snapshot) => {
+        const scope = scopes.get(scopeKey);
+        if (scope?.host === live) accept(scope, snapshot);
+      });
+      hosts.set(context.parentHwnd, live);
+      return live;
+    }
     const binPath = binary();
-    const child = isLinux
-      ? spawn(binPath, ['--pane-coordinator', context.parentHwnd, String(process.pid), input.cacheDirectory], { stdio: ['pipe', 'pipe', 'pipe'] })
-      : spawn(binPath, [context.parentHwnd, String(process.pid), input.cacheDirectory, chrome], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(binPath, [context.parentHwnd, String(process.pid), input.cacheDirectory, chrome], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     const live: Host = { child, pending: new Map(), queue: Promise.resolve(), stopped: false }; hosts.set(context.parentHwnd, live);
     createInterface({ input: child.stdout }).on('line', line => {
       try {
@@ -167,11 +179,13 @@ export function createNativePaneBridge(input: { cacheDirectory: string; nativeDi
   }
   function send(live: Host, data: Record<string, unknown>): Promise<PaneReply> {
     if (live.stopped) return Promise.resolve(unavailable());
+    if (live.linuxCoordinator) return live.linuxCoordinator.handle(data);
+    if (!live.child) return Promise.resolve(unavailable());
     return new Promise(resolve => {
       const id = randomUUID();
       const timer = setTimeout(() => { live.pending.delete(id); resolve({ ok: false, error: 'Native window command timed out.' }); }, 16000);
       live.pending.set(id, { resolve, timer });
-      live.child.stdin.write(JSON.stringify({ ...data, id }) + '\n', error => { if (error) { clearTimeout(timer); live.pending.delete(id); resolve({ ok: false, error: error.message }); } });
+      live.child!.stdin.write(JSON.stringify({ ...data, id }) + '\n', error => { if (error) { clearTimeout(timer); live.pending.delete(id); resolve({ ok: false, error: error.message }); } });
     });
   }
   function queued(scope: Scope, op: string, params: Record<string, unknown> = {}, revision?: number, transaction = false): Promise<PaneReply> {
@@ -504,12 +518,12 @@ export function createNativePaneBridge(input: { cacheDirectory: string; nativeDi
       for(const map of [dragOwners,localDragOwners]){for(const timer of map.values())clearTimeout(timer);map.clear();}
       const all = [...hosts.values()];
       let deadline:ReturnType<typeof setTimeout>|undefined;
-      const drain=(async()=>{await transferTail;await overlayTail;await Promise.all(all.map(async live=>{await live.queue.catch(()=>undefined);await send(live,{op:'release-host'});live.child.stdin.end();}));})();
+      const drain=(async()=>{await transferTail;await overlayTail;await Promise.all(all.map(async live=>{await live.queue.catch(()=>undefined);await send(live,{op:'release-host'});live.linuxCoordinator?.dispose();live.child?.stdin.end();}));})();
       try {
         await Promise.race([drain,new Promise<void>(resolve=>{deadline=setTimeout(()=>{
           // A stalled helper must not trap a saved restart. Its independent
           // recovery guard owns original native-window restoration.
-          for(const live of all){live.stopped=true;for(const request of live.pending.values()){clearTimeout(request.timer);request.resolve(unavailable());}live.pending.clear();live.child.kill();}
+          for(const live of all){live.stopped=true;for(const request of live.pending.values()){clearTimeout(request.timer);request.resolve(unavailable());}live.pending.clear();live.linuxCoordinator?.dispose();live.child?.kill();}
           resolve();
         },20000);})]);
       } finally {if(deadline)clearTimeout(deadline);owners.clear();scopes.clear();hosts.clear();}

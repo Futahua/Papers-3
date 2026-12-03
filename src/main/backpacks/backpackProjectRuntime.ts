@@ -256,6 +256,19 @@ export class BackpackProjectRuntime {
     this.fit();
   }
 
+  uncoverTitlebar(titlebarHeight = 40): void {
+    if (!this.view || !this.presented) return;
+    if (this.bounds && this.bounds.y < titlebarHeight) {
+      const delta = titlebarHeight - this.bounds.y;
+      this.bounds = {
+        ...this.bounds,
+        y: titlebarHeight,
+        height: Math.max(0, this.bounds.height - delta),
+      };
+      this.fit();
+    }
+  }
+
   async flushBeforeClose(): Promise<void> {
     const view = this.view;
     if (!view || view.webContents.isDestroyed()) return;

@@ -1,12 +1,14 @@
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <xcb/xcb.h>
 #include <xcb/shape.h>
@@ -17,13 +19,13 @@ typedef struct {
     xcb_atom_t net_client_list_stacking, net_active_window, net_wm_name, utf8_string;
     xcb_atom_t net_wm_pid, net_wm_state, net_wm_state_hidden, net_wm_state_max_vert;
     xcb_atom_t net_wm_state_max_horz, net_wm_window_type, net_wm_window_type_desktop;
-    xcb_atom_t net_wm_window_type_dock, net_frame_extents, net_close_window, wm_change_state;
+    xcb_atom_t net_wm_window_type_dock, net_frame_extents, gtk_frame_extents, net_close_window, wm_change_state;
 } x11_ctx_t;
 
 typedef struct {
     xcb_window_t win;
     char title[512], wm_class[256], exe_path[PATH_MAX];
-    int32_t pid, x, y, w, h, fl, fr, ft, fb;
+    int32_t pid, x, y, w, h, fl, fr, ft, fb, gl, gr, gt, gb;
     bool valid, minimized, maximized, skip_taskbar;
 } win_info_t;
 
@@ -57,6 +59,7 @@ static bool x11_init(x11_ctx_t *ctx) {
     ctx->net_wm_window_type_desktop = intern_atom(ctx->c, "_NET_WM_WINDOW_TYPE_DESKTOP");
     ctx->net_wm_window_type_dock = intern_atom(ctx->c, "_NET_WM_WINDOW_TYPE_DOCK");
     ctx->net_frame_extents = intern_atom(ctx->c, "_NET_FRAME_EXTENTS");
+    ctx->gtk_frame_extents = intern_atom(ctx->c, "_GTK_FRAME_EXTENTS");
     ctx->net_close_window = intern_atom(ctx->c, "_NET_CLOSE_WINDOW");
     ctx->wm_change_state = intern_atom(ctx->c, "WM_CHANGE_STATE");
     return true;
@@ -110,6 +113,7 @@ static bool observe_win(x11_ctx_t *ctx, xcb_window_t win, win_info_t *info) {
     xcb_get_property_cookie_t sck = xcb_get_property(ctx->c, 0, win, ctx->net_wm_state, XCB_ATOM_ATOM, 0, 32);
     xcb_get_property_cookie_t tck = xcb_get_property(ctx->c, 0, win, ctx->net_wm_window_type, XCB_ATOM_ATOM, 0, 16);
     xcb_get_property_cookie_t fck = xcb_get_property(ctx->c, 0, win, ctx->net_frame_extents, XCB_ATOM_CARDINAL, 0, 4);
+    xcb_get_property_cookie_t gfck = xcb_get_property(ctx->c, 0, win, ctx->gtk_frame_extents, XCB_ATOM_CARDINAL, 0, 4);
 
     xcb_get_window_attributes_reply_t *ar = xcb_get_window_attributes_reply(ctx->c, ack, NULL);
     xcb_get_geometry_reply_t *gr = xcb_get_geometry_reply(ctx->c, gck, NULL);
@@ -120,8 +124,9 @@ static bool observe_win(x11_ctx_t *ctx, xcb_window_t win, win_info_t *info) {
     xcb_get_property_reply_t *sr = xcb_get_property_reply(ctx->c, sck, NULL);
     xcb_get_property_reply_t *tr = xcb_get_property_reply(ctx->c, tck, NULL);
     xcb_get_property_reply_t *fr = xcb_get_property_reply(ctx->c, fck, NULL);
+    xcb_get_property_reply_t *gfr = xcb_get_property_reply(ctx->c, gfck, NULL);
 
-    if (!ar || !gr) { free(ar); free(gr); free(nr); free(wr); free(cr); free(pr); free(sr); free(tr); free(fr); return false; }
+    if (!ar || !gr) { free(ar); free(gr); free(nr); free(wr); free(cr); free(pr); free(sr); free(tr); free(fr); free(gfr); return false; }
 
     if (tr) {
         int n = xcb_get_property_value_length(tr) / 4;
@@ -169,6 +174,10 @@ static bool observe_win(x11_ctx_t *ctx, xcb_window_t win, win_info_t *info) {
         uint32_t *e = (uint32_t *)xcb_get_property_value(fr);
         info->fl = (int32_t)e[0]; info->fr = (int32_t)e[1]; info->ft = (int32_t)e[2]; info->fb = (int32_t)e[3];
     }
+    if (gfr && xcb_get_property_value_length(gfr) >= 16) {
+        uint32_t *e = (uint32_t *)xcb_get_property_value(gfr);
+        info->gl = (int32_t)e[0]; info->gr = (int32_t)e[1]; info->gt = (int32_t)e[2]; info->gb = (int32_t)e[3];
+    }
     xcb_translate_coordinates_reply_t *tcr = xcb_translate_coordinates_reply(ctx->c,
         xcb_translate_coordinates(ctx->c, win, ctx->screen->root, 0, 0), NULL);
     if (tcr) {
@@ -177,7 +186,7 @@ static bool observe_win(x11_ctx_t *ctx, xcb_window_t win, win_info_t *info) {
         free(tcr);
     } else { info->x = gr->x; info->y = gr->y; info->w = gr->width; info->h = gr->height; }
     info->valid = true;
-    free(ar); free(gr); free(nr); free(wr); free(cr); free(pr); free(sr); free(tr); free(fr);
+    free(ar); free(gr); free(nr); free(wr); free(cr); free(pr); free(sr); free(tr); free(fr); free(gfr);
     return true;
 }
 
@@ -189,6 +198,7 @@ static void print_obs(const win_info_t *i) {
     if (i->pid > 0) printf(",\"processId\":%d", i->pid); else fputs(",\"processId\":null", stdout);
     if (i->exe_path[0]) { fputs(",\"processPath\":", stdout); json_str(i->exe_path); } else fputs(",\"processPath\":null", stdout);
     printf(",\"handle\":%u", i->win);
+    printf(",\"windowInstanceId\":\"W%08x%08x\"", (uint32_t)i->win, (uint32_t)(i->pid > 0 ? i->pid : 0));
     if (i->wm_class[0]) { fputs(",\"windowClass\":", stdout); json_str(i->wm_class); }
     fputs(",\"state\":", stdout); json_str(st);
     printf(",\"bounds\":{\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d}}", i->x, i->y, i->w > 0 ? i->w : 1, i->h > 0 ? i->h : 1);
@@ -368,6 +378,7 @@ static void save_win_if_needed(x11_ctx_t *ctx, xcb_window_t win) {
 static void restore_one_saved(x11_ctx_t *ctx, const saved_win_t *s) {
     win_info_t cur;
     if (!observe_win(ctx, s->win, &cur)) return;
+    xcb_delete_property(ctx->c, s->win, XCB_ATOM_WM_TRANSIENT_FOR);
     ewmh_msg(ctx, s->win, ctx->net_wm_state, 0, ctx->net_wm_state_hidden, 0, 2);
     xcb_map_window(ctx->c, s->win);
     xcb_flush(ctx->c);
@@ -396,7 +407,247 @@ static void restore_all_saved(x11_ctx_t *ctx) {
     }
 }
 
-static int run_pane_coordinator(x11_ctx_t *ctx, xcb_window_t host_win) {
+typedef struct {
+    bool active, moved, had_shift, preview_sent;
+    xcb_window_t win;
+    int32_t pid, start_x, start_y, start_rx, start_ry, last_hx, last_hy;
+} shift_drag_t;
+
+static xcb_window_t g_preview_win = 0;
+
+static void update_drop_preview(x11_ctx_t *ctx, bool show, int x, int y, int w, int h) {
+    if (!show || w < 16 || h < 16) {
+        if (g_preview_win) {
+            xcb_unmap_window(ctx->c, g_preview_win);
+            xcb_flush(ctx->c);
+        }
+        return;
+    }
+    if (!g_preview_win) {
+        g_preview_win = xcb_generate_id(ctx->c);
+        uint32_t vals[2] = { 0x4da6ff, 1 }; /* background pixel (blue), override_redirect=1 */
+        xcb_create_window(ctx->c, XCB_COPY_FROM_PARENT, g_preview_win, ctx->screen->root,
+            x, y, (uint16_t)w, (uint16_t)h, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT,
+            ctx->screen->root_visual, XCB_CW_BACK_PIXEL | XCB_CW_OVERRIDE_REDIRECT, vals);
+        /* Empty input shape so the preview frame is 100% click-through. */
+        xcb_shape_rectangles(ctx->c, XCB_SHAPE_SO_SET, XCB_SHAPE_SK_INPUT, XCB_CLIP_ORDERING_UNSORTED,
+            g_preview_win, 0, 0, 0, NULL);
+    }
+    uint32_t cfg[5] = { (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h, XCB_STACK_MODE_ABOVE };
+    xcb_configure_window(ctx->c, g_preview_win,
+        XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT | XCB_CONFIG_WINDOW_STACK_MODE,
+        cfg);
+    int b = 4;
+    xcb_rectangle_t rects[4] = {
+        { 0, 0, (uint16_t)w, (uint16_t)b },
+        { 0, (int16_t)(h - b), (uint16_t)w, (uint16_t)b },
+        { 0, (int16_t)b, (uint16_t)b, (uint16_t)(h - 2 * b) },
+        { (int16_t)(w - b), (int16_t)b, (uint16_t)b, (uint16_t)(h - 2 * b) },
+    };
+    xcb_shape_rectangles(ctx->c, XCB_SHAPE_SO_SET, XCB_SHAPE_SK_BOUNDING, XCB_CLIP_ORDERING_UNSORTED,
+        g_preview_win, 0, 0, 4, rects);
+    xcb_map_window(ctx->c, g_preview_win);
+    xcb_flush(ctx->c);
+}
+
+static void get_host_origin(x11_ctx_t *ctx, int *ox, int *oy) {
+    *ox = 0; *oy = 0;
+    if (!g_host_win) return;
+    xcb_translate_coordinates_reply_t *tcr = xcb_translate_coordinates_reply(ctx->c,
+        xcb_translate_coordinates(ctx->c, g_host_win, ctx->screen->root, 0, 0), NULL);
+    if (tcr) {
+        *ox = tcr->dst_x;
+        *oy = tcr->dst_y;
+        free(tcr);
+    }
+}
+
+static void poll_shift_drag(x11_ctx_t *ctx, int host_pid, shift_drag_t *d) {
+    xcb_query_pointer_reply_t *qp = xcb_query_pointer_reply(ctx->c, xcb_query_pointer(ctx->c, ctx->screen->root), NULL);
+    if (!qp) return;
+    bool mouse1 = (qp->mask & XCB_BUTTON_MASK_1) != 0;
+    bool shift = (qp->mask & XCB_MOD_MASK_SHIFT) != 0;
+    int rx = qp->root_x, ry = qp->root_y;
+    free(qp);
+
+    if (mouse1) {
+        if (!d->active) {
+            xcb_window_t w = get_active(ctx);
+            win_info_t info;
+            if (w && w != g_host_win && observe_win(ctx, w, &info) && !info.skip_taskbar && (host_pid <= 0 || info.pid != host_pid)) {
+                d->active = true;
+                d->win = w;
+                d->pid = info.pid;
+                d->start_x = info.x;
+                d->start_y = info.y;
+                d->start_rx = rx;
+                d->start_ry = ry;
+                d->moved = false;
+                d->had_shift = shift;
+                d->preview_sent = false;
+            }
+        } else {
+            if (shift) d->had_shift = true;
+            win_info_t info;
+            if (observe_win(ctx, d->win, &info)) {
+                if (abs(info.x - d->start_x) > 4 || abs(info.y - d->start_y) > 4) d->moved = true;
+            }
+            if ((d->had_shift || shift) && d->moved) {
+                int hox = 0, hoy = 0;
+                get_host_origin(ctx, &hox, &hoy);
+                int lx = rx - hox, ly = ry - hoy;
+                if (!d->preview_sent || abs(lx - d->last_hx) > 6 || abs(ly - d->last_hy) > 6) {
+                    d->preview_sent = true;
+                    d->last_hx = lx; d->last_hy = ly;
+                    printf("{\"event\":\"shift-hover\",\"active\":true,\"x\":%d,\"y\":%d}\n", lx, ly);
+                    fflush(stdout);
+                }
+            }
+        }
+    } else if (d->active) {
+        if (d->preview_sent) {
+            update_drop_preview(ctx, false, 0, 0, 0, 0);
+            printf("{\"event\":\"shift-hover\",\"active\":false,\"x\":0,\"y\":0}\n");
+            fflush(stdout);
+        }
+        if ((d->had_shift || shift) && d->moved && d->win) {
+            win_info_t info;
+            if (observe_win(ctx, d->win, &info)) {
+                int hox = 0, hoy = 0;
+                get_host_origin(ctx, &hox, &hoy);
+                printf("{\"event\":\"shift-drop\",\"handle\":%u,\"pid\":%d,\"x\":%d,\"y\":%d,\"title\":",
+                    d->win, info.pid, rx - hox, ry - hoy);
+                json_str(info.title);
+                printf("}\n");
+                fflush(stdout);
+            }
+        }
+        memset(d, 0, sizeof(*d));
+    }
+}
+
+static uint64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void raise_win_no_focus(x11_ctx_t *ctx, xcb_window_t win) {
+    uint32_t stack = XCB_STACK_MODE_ABOVE;
+    xcb_configure_window(ctx->c, win, XCB_CONFIG_WINDOW_STACK_MODE, &stack);
+    xcb_flush(ctx->c);
+}
+
+typedef struct {
+    xcb_window_t win;
+    char scope[128];
+    int32_t rx, ry, rw, rh;
+    int32_t base_vx, base_vy, base_vw, base_vh;
+    int32_t last_vx, last_vy, last_vw, last_vh;
+    int32_t gl, gr, gt, gb;
+    bool visible;
+    bool resizing;
+    bool calibrated;
+    uint64_t ignore_until_ms;
+} tracked_win_t;
+
+static void keep_visible_above_host(x11_ctx_t *ctx, tracked_win_t *attached, int n_attached, bool visible) {
+    if (!visible || !g_host_win || n_attached <= 0) return;
+    if (get_active(ctx) != g_host_win) return;
+    xcb_window_t *ws = NULL;
+    int n = get_clients(ctx, &ws);
+    int host_idx = -1;
+    for (int i = 0; i < n; i++) {
+        if (ws[i] == g_host_win) { host_idx = i; break; }
+    }
+    if (host_idx >= 0) {
+        for (int a = 0; a < n_attached; a++) {
+            if (!attached[a].visible) continue;
+            int w_idx = -1;
+            for (int i = 0; i < n; i++) {
+                if (ws[i] == attached[a].win) { w_idx = i; break; }
+            }
+            if (w_idx >= 0 && w_idx < host_idx) {
+                raise_win_no_focus(ctx, attached[a].win);
+            }
+        }
+    }
+    free(ws);
+}
+
+static bool poll_native_resizes(x11_ctx_t *ctx, tracked_win_t *attached, int n_attached, const shift_drag_t *drag) {
+    if (n_attached <= 0) return false;
+    if (drag->active && drag->had_shift) return false;
+    xcb_query_pointer_reply_t *qp = xcb_query_pointer_reply(ctx->c, xcb_query_pointer(ctx->c, ctx->screen->root), NULL);
+    bool mouse1 = qp ? ((qp->mask & XCB_BUTTON_MASK_1) != 0) : false;
+    if (qp) free(qp);
+
+    int hox = 0, hoy = 0;
+    get_host_origin(ctx, &hox, &hoy);
+
+    uint64_t tnow = now_ms();
+    bool any_resizing = false;
+    for (int i = 0; i < n_attached; i++) {
+        tracked_win_t *t = &attached[i];
+        if (!t->visible || tnow < t->ignore_until_ms) continue;
+        win_info_t info;
+        if (!observe_win(ctx, t->win, &info) || info.minimized || info.maximized) continue;
+
+        int vx = (info.x + t->gl) - hox;
+        int vy = (info.y + t->gt) - hoy;
+        int vw = info.w - t->gl - t->gr;
+        int vh = info.h - t->gt - t->gb;
+        if (vw < 50 || vh < 50) continue;
+
+        if (!t->calibrated && !mouse1) {
+            t->base_vx = vx; t->base_vy = vy; t->base_vw = vw; t->base_vh = vh;
+            t->last_vx = vx; t->last_vy = vy; t->last_vw = vw; t->last_vh = vh;
+            t->calibrated = true;
+            continue;
+        }
+        if (!t->calibrated) continue;
+
+        bool size_changed = (abs(vw - t->base_vw) >= 3 || abs(vh - t->base_vh) >= 3);
+        bool delta_changed = (abs(vx - t->last_vx) >= 2 || abs(vy - t->last_vy) >= 2 ||
+                              abs(vw - t->last_vw) >= 2 || abs(vh - t->last_vh) >= 2);
+
+        if ((t->resizing || size_changed) && delta_changed) {
+            t->resizing = mouse1;
+            int ex = t->rx + (vx - t->base_vx);
+            int ey = t->ry + (vy - t->base_vy);
+            int ew = t->rw + (vw - t->base_vw);
+            int eh = t->rh + (vh - t->base_vh);
+            t->last_vx = vx; t->last_vy = vy; t->last_vw = vw; t->last_vh = vh;
+            if (!mouse1) {
+                t->base_vx = vx; t->base_vy = vy; t->base_vw = vw; t->base_vh = vh;
+                t->rx = ex; t->ry = ey; t->rw = ew; t->rh = eh;
+            }
+            printf("{\"event\":\"native-resize\",\"scope\":");
+            json_str(t->scope);
+            printf(",\"handle\":%u,\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d,\"dragging\":%s}\n",
+                t->win, ex, ey, ew, eh, mouse1 ? "true" : "false");
+            fflush(stdout);
+        } else if (t->resizing && !mouse1) {
+            t->resizing = false;
+            int ex = t->rx + (vx - t->base_vx);
+            int ey = t->ry + (vy - t->base_vy);
+            int ew = t->rw + (vw - t->base_vw);
+            int eh = t->rh + (vh - t->base_vh);
+            t->base_vx = vx; t->base_vy = vy; t->base_vw = vw; t->base_vh = vh;
+            t->last_vx = vx; t->last_vy = vy; t->last_vw = vw; t->last_vh = vh;
+            t->rx = ex; t->ry = ey; t->rw = ew; t->rh = eh;
+            printf("{\"event\":\"native-resize\",\"scope\":");
+            json_str(t->scope);
+            printf(",\"handle\":%u,\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d,\"dragging\":false}\n",
+                t->win, ex, ey, ew, eh);
+            fflush(stdout);
+        }
+        if (t->resizing) any_resizing = true;
+    }
+    return any_resizing || mouse1;
+}
+
+static int run_pane_coordinator(x11_ctx_t *ctx, xcb_window_t host_win, int host_pid) {
     g_host_win = host_win;
     char line[65536];
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -404,11 +655,31 @@ static int run_pane_coordinator(x11_ctx_t *ctx, xcb_window_t host_win) {
     char binding[128] = "";
     int vx = 0, vy = 0, vw = 1280, vh = 720;
     bool visible = true;
-    xcb_window_t attached[64];
+    tracked_win_t attached[64];
+    memset(attached, 0, sizeof(attached));
     int n_attached = 0;
     int selected_idx = -1;
+    shift_drag_t drag;
+    memset(&drag, 0, sizeof(drag));
+    bool fast_poll = false;
 
-    while (fgets(line, sizeof(line), stdin)) {
+    for (;;) {
+        struct pollfd pfd;
+        pfd.fd = STDIN_FILENO;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, (drag.active || fast_poll) ? 30 : 75);
+        if (pr == 0) {
+            poll_shift_drag(ctx, host_pid, &drag);
+            fast_poll = poll_native_resizes(ctx, attached, n_attached, &drag);
+            keep_visible_above_host(ctx, attached, n_attached, visible);
+            continue;
+        }
+        if (pr < 0) continue;
+        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            if (!(pfd.revents & POLLIN)) break;
+        }
+        if (!fgets(line, sizeof(line), stdin)) break;
         int has_req = 0; char id_str[128] = {0}, op[64] = {0};
         has_req = jint(line, "requestId", &has_req) ? 1 : 0;
         if (jstr(line, "id", id_str, sizeof(id_str))) { /* uuid id */ }
@@ -421,10 +692,8 @@ static int run_pane_coordinator(x11_ctx_t *ctx, xcb_window_t host_win) {
         if (strcmp(op, "mount") == 0) {
             const char *rp = strstr(line, "\"rect\"");
             if (rp) { jint(rp, "x", &vx); jint(rp, "y", &vy); jint(rp, "width", &vw); jint(rp, "height", &vh); }
-            if (g_host_win && vw > 0 && vh > 0) {
-                g_host_w = vw; g_host_h = vh;
-                apply_cutouts(ctx, g_host_win, vw, vh, NULL, 0);
-            }
+            /* Never clip g_host_win via XShape; reset any stale shape mask once so Papers stays full-frame. */
+            if (g_host_win) apply_cutouts(ctx, g_host_win, 1, 1, NULL, 0);
             if (id_str[0]) {
                 printf("{\"id\":\"%s\",\"ok\":true,\"snapshot\":{\"binding\":\"%s\",\"bindingGeneration\":1,\"stateRevision\":1,\"geometryRevision\":1,\"viewport\":{\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d},\"tree\":null,\"presented\":%s,\"groups\":[]}}\n",
                     id_str, binding, vx, vy, vw, vh, visible ? "true" : "false");
@@ -433,52 +702,102 @@ static int run_pane_coordinator(x11_ctx_t *ctx, xcb_window_t host_win) {
             int h = 0; xcb_window_t w = 0;
             if (jint(line, "handle", &h) && h > 0) w = (xcb_window_t)h;
             else { char t[64] = {0}; if (jstr(line, "target", t, sizeof(t))) parse_rid(t, &w); }
+            int rx = vx, ry = vy, rw = vw, rh = vh;
+            const char *rp = strstr(line, "\"rect\"");
+            if (rp) { jint(rp, "x", &rx); jint(rp, "y", &ry); jint(rp, "width", &rw); jint(rp, "height", &rh); }
             if (w && n_attached < 64) {
                 save_win_if_needed(ctx, w);
                 int idx = -1;
-                for (int i = 0; i < n_attached; i++) if (attached[i] == w) idx = i;
-                if (idx < 0) { attached[n_attached++] = w; idx = n_attached - 1; }
+                for (int i = 0; i < n_attached; i++) if (attached[i].win == w) idx = i;
+                if (idx < 0) {
+                    idx = n_attached++;
+                    memset(&attached[idx], 0, sizeof(tracked_win_t));
+                    attached[idx].win = w;
+                }
                 selected_idx = idx;
                 win_info_t info;
                 if (observe_win(ctx, w, &info)) {
+                    bool need_wait = info.maximized || info.minimized;
                     ewmh_msg(ctx, w, ctx->net_wm_state, 0, ctx->net_wm_state_hidden, 0, 2);
-                    int cw = vw - info.fl - info.fr; if (cw < 50) cw = 50;
-                    int ch = vh - info.ft - info.fb; if (ch < 50) ch = 50;
-                    uint32_t v[4] = { (uint32_t)vx, (uint32_t)vy, (uint32_t)cw, (uint32_t)ch };
+                    ewmh_msg(ctx, w, ctx->net_wm_state, 0, ctx->net_wm_state_max_vert, ctx->net_wm_state_max_horz, 2);
+                    xcb_map_window(ctx->c, w);
+                    /* Do NOT set WM_TRANSIENT_FOR: xfwm4 bounces keyboard focus from parent (Papers)
+                       back to transient children, causing docked apps to steal F11. Instead, stack
+                       docked windows above g_host_win via XCB_STACK_MODE_ABOVE. */
+                    xcb_delete_property(ctx->c, w, XCB_ATOM_WM_TRANSIENT_FOR);
+                    xcb_flush(ctx->c);
+                    if (need_wait) {
+                        usleep(45000);
+                        observe_win(ctx, w, &info);
+                    }
+                    int gl = info.gl, gr_e = info.gr, gt = info.gt, gb = info.gb;
+                    if (gl == 0 && gr_e == 0 && gt == 0 && gb == 0 && info.fl == 0 && info.fr == 0 && info.ft == 0 && info.fb == 0 &&
+                        (strcasestr(info.wm_class, "chrome") || strcasestr(info.wm_class, "chromium"))) {
+                        /* Chrome/Chromium Ozone X11 draws an internal ~10px CSD shadow border when unmaximized. */
+                        gl = 10; gr_e = 10; gt = 8; gb = 10;
+                    }
+                    int hox = 0, hoy = 0;
+                    get_host_origin(ctx, &hox, &hoy);
+                    int px = hox + rx - gl;
+                    int py = hoy + ry - gt;
+                    int cw = rw - info.fl - info.fr + gl + gr_e; if (cw < 50) cw = 50;
+                    int ch = rh - info.ft - info.fb + gt + gb; if (ch < 50) ch = 50;
+                    uint32_t v[4] = { (uint32_t)px, (uint32_t)py, (uint32_t)cw, (uint32_t)ch };
                     xcb_configure_window(ctx->c, w, XCB_CONFIG_WINDOW_X|XCB_CONFIG_WINDOW_Y|XCB_CONFIG_WINDOW_WIDTH|XCB_CONFIG_WINDOW_HEIGHT, v);
                     xcb_flush(ctx->c);
+                    if (visible) raise_win_no_focus(ctx, w);
+                    tracked_win_t *t = &attached[idx];
+                    snprintf(t->scope, sizeof(t->scope), "%s", scope_key);
+                    t->rx = rx; t->ry = ry; t->rw = rw; t->rh = rh;
+                    t->last_vx = rx; t->last_vy = ry; t->last_vw = rw; t->last_vh = rh;
+                    t->gl = gl; t->gr = gr_e; t->gt = gt; t->gb = gb;
+                    t->visible = true;
+                    t->resizing = false;
+                    t->calibrated = false;
+                    t->ignore_until_ms = now_ms() + 180;
+                    if (id_str[0]) {
+                        printf("{\"id\":\"%s\",\"ok\":true,\"tabId\":\"tab-%u\",\"title\":", id_str, w);
+                        json_str(info.title);
+                        printf("}\n");
+                    }
+                } else if (id_str[0]) {
+                    printf("{\"id\":\"%s\",\"ok\":false,\"error\":\"window not observable\"}\n", id_str);
                 }
-                if (g_host_win && vw > 0 && vh > 0 && visible) {
-                    rect_t hole = { vx, vy, vx + vw, vy + vh };
-                    apply_cutouts(ctx, g_host_win, vw, vh, &hole, 1);
-                }
-                if (id_str[0]) printf("{\"id\":\"%s\",\"ok\":true,\"tabId\":\"tab-%u\"}\n", id_str, w);
             } else if (id_str[0]) {
                 printf("{\"id\":\"%s\",\"ok\":false,\"error\":\"invalid window handle\"}\n", id_str);
             }
+        } else if (strcmp(op, "hide") == 0) {
+            int h = 0; xcb_window_t w = 0;
+            if (jint(line, "handle", &h) && h > 0) w = (xcb_window_t)h;
+            if (w) {
+                for (int i = 0; i < n_attached; i++) {
+                    if (attached[i].win == w) { attached[i].visible = false; attached[i].resizing = false; }
+                }
+                xcb_delete_property(ctx->c, w, XCB_ATOM_WM_TRANSIENT_FOR);
+                ewmh_msg(ctx, w, ctx->wm_change_state, 3, 0, 0, 0);
+                xcb_flush(ctx->c);
+            }
+            if (id_str[0]) printf("{\"id\":\"%s\",\"ok\":true}\n", id_str);
         } else if (strcmp(op, "select") == 0 || strcmp(op, "raise") == 0) {
             char tid[64] = {0}; xcb_window_t sel = 0;
             if (jstr(line, "tabId", tid, sizeof(tid))) {
                 for (int i = 0; i < n_attached; i++) {
-                    char buf[32]; snprintf(buf, sizeof(buf), "tab-%u", attached[i]);
-                    if (strcmp(buf, tid) == 0) { sel = attached[i]; selected_idx = i; break; }
+                    char buf[32]; snprintf(buf, sizeof(buf), "tab-%u", attached[i].win);
+                    if (strcmp(buf, tid) == 0) { sel = attached[i].win; selected_idx = i; break; }
                 }
             }
-            if (!sel && selected_idx >= 0 && selected_idx < n_attached) sel = attached[selected_idx];
+            if (!sel && selected_idx >= 0 && selected_idx < n_attached) sel = attached[selected_idx].win;
             if (sel && visible) {
-                for (int i = 0; i < n_attached; i++) {
-                    if (attached[i] != sel) ewmh_msg(ctx, attached[i], ctx->wm_change_state, 3, 0, 0, 0);
-                }
-                activate_win(ctx, sel, NULL);
+                raise_win_no_focus(ctx, sel);
             }
             if (id_str[0]) printf("{\"id\":\"%s\",\"ok\":true}\n", id_str);
         } else if (strcmp(op, "detach") == 0) {
             char tid[64] = {0}; xcb_window_t dw = 0;
             if (jstr(line, "tabId", tid, sizeof(tid))) {
                 for (int i = 0; i < n_attached; i++) {
-                    char buf[32]; snprintf(buf, sizeof(buf), "tab-%u", attached[i]);
+                    char buf[32]; snprintf(buf, sizeof(buf), "tab-%u", attached[i].win);
                     if (strcmp(buf, tid) == 0) {
-                        dw = attached[i];
+                        dw = attached[i].win;
                         for (int j = i; j + 1 < n_attached; j++) attached[j] = attached[j + 1];
                         n_attached--;
                         if (selected_idx >= n_attached) selected_idx = n_attached - 1;
@@ -493,24 +812,39 @@ static int run_pane_coordinator(x11_ctx_t *ctx, xcb_window_t host_win) {
                     }
                 }
             }
-            if (n_attached == 0 && g_host_win && vw > 0 && vh > 0) {
-                apply_cutouts(ctx, g_host_win, vw, vh, NULL, 0);
-            }
             if (id_str[0]) printf("{\"id\":\"%s\",\"ok\":true}\n", id_str);
         } else if (strcmp(op, "present") == 0) {
             int vis_int = 1;
             if (strstr(line, "\"visible\":false")) vis_int = 0;
             visible = vis_int != 0;
             if (!visible) {
-                if (g_host_win && vw > 0 && vh > 0) apply_cutouts(ctx, g_host_win, vw, vh, NULL, 0);
-                for (int i = 0; i < n_attached; i++) ewmh_msg(ctx, attached[i], ctx->wm_change_state, 3, 0, 0, 0);
-            } else if (n_attached > 0 && g_host_win && vw > 0 && vh > 0) {
-                rect_t hole = { vx, vy, vx + vw, vy + vh };
-                apply_cutouts(ctx, g_host_win, vw, vh, &hole, 1);
-                if (selected_idx >= 0 && selected_idx < n_attached) activate_win(ctx, attached[selected_idx], NULL);
+                for (int i = 0; i < n_attached; i++) {
+                    attached[i].visible = false;
+                    attached[i].resizing = false;
+                    xcb_delete_property(ctx->c, attached[i].win, XCB_ATOM_WM_TRANSIENT_FOR);
+                    ewmh_msg(ctx, attached[i].win, ctx->wm_change_state, 3, 0, 0, 0);
+                }
+                xcb_flush(ctx->c);
+            } else if (selected_idx >= 0 && selected_idx < n_attached) {
+                xcb_window_t sel = attached[selected_idx].win;
+                raise_win_no_focus(ctx, sel);
+            }
+            if (id_str[0]) printf("{\"id\":\"%s\",\"ok\":true}\n", id_str);
+        } else if (strcmp(op, "drop-preview") == 0) {
+            bool show = strstr(line, "\"visible\":true") != NULL;
+            int px = 0, py = 0, pw = 0, ph = 0;
+            if (show) {
+                const char *rp = strstr(line, "\"rect\"");
+                if (rp) { jint(rp, "x", &px); jint(rp, "y", &py); jint(rp, "width", &pw); jint(rp, "height", &ph); }
+                int hox = 0, hoy = 0;
+                get_host_origin(ctx, &hox, &hoy);
+                update_drop_preview(ctx, true, hox + px, hoy + py, pw, ph);
+            } else {
+                update_drop_preview(ctx, false, 0, 0, 0, 0);
             }
             if (id_str[0]) printf("{\"id\":\"%s\",\"ok\":true}\n", id_str);
         } else if (strcmp(op, "release") == 0 || strcmp(op, "dispose") == 0) {
+            update_drop_preview(ctx, false, 0, 0, 0, 0);
             restore_all_saved(ctx);
             n_attached = 0;
             if (id_str[0]) printf("{\"id\":\"%s\",\"ok\":true}\n", id_str);
@@ -528,7 +862,7 @@ int main(int argc, char **argv) {
     x11_ctx_t ctx; if (!x11_init(&ctx)) { fprintf(stderr, "papers-x11d: X11 connect failed\n"); return 1; }
     int rc = 0;
     if (strcmp(argv[1], "--window-helper") == 0) rc = run_helper(&ctx);
-    else if (strcmp(argv[1], "--pane-coordinator") == 0) rc = run_pane_coordinator(&ctx, argc >= 3 ? (xcb_window_t)strtoul(argv[2], NULL, 0) : 0);
+    else if (strcmp(argv[1], "--pane-coordinator") == 0) rc = run_pane_coordinator(&ctx, argc >= 3 ? (xcb_window_t)strtoul(argv[2], NULL, 0) : 0, argc >= 4 ? atoi(argv[3]) : 0);
     else if (strcmp(argv[1], "--fg-bridge") == 0 && argc >= 3) {
         if (strcmp(argv[2], "foreground") == 0) printf("%u\n", get_active(&ctx));
         else if (strcmp(argv[2], "is-window") == 0 && argc >= 4) { win_info_t i; rc = observe_win(&ctx, (xcb_window_t)strtoul(argv[3], NULL, 0), &i) ? 0 : 1; }

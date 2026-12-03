@@ -220,11 +220,38 @@ input:focus-visible {
   background: color-mix(in srgb, var(--titlebar-symbol) 10%, transparent);
 }
 
-/* Reserved space under the OS-painted window controls (min/maximize/close). */
+/* Custom window controls (min/maximize/close) so Clean Mode can hide them
+   completely on both Windows and Linux without native WCO remnants. */
 .titlebar-window-controls {
-  width: 140px;
-  height: 1px;
-  pointer-events: none;
+  display: flex;
+  align-items: stretch;
+  height: var(--titlebar-height);
+  margin-right: -12px;
+  margin-left: 4px;
+}
+
+.titlebar-window-control {
+  display: inline-grid;
+  place-items: center;
+  width: 46px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--titlebar-symbol);
+  cursor: pointer;
+}
+
+.titlebar-window-control:hover,
+.titlebar-window-control:focus-visible {
+  background: color-mix(in srgb, var(--titlebar-symbol) 12%, transparent);
+}
+
+.titlebar-window-control-close:hover,
+.titlebar-window-control-close:focus-visible {
+  background: #c42b1c;
+  color: #ffffff;
 }
 
 /* Anything clickable in the title bar must opt out of the drag region. */
@@ -1191,3 +1218,22 @@ input:focus-visible {
 .settings-overlay { position: absolute; inset: var(--titlebar-height) 0 0; z-index: 40; background: var(--paper); overflow: auto; }
 .settings-overlay .pane { overflow: visible; }
 .settings-return { margin: 16px 24px 0; }
+
+/* Clean mode: hide the top Papers strip and window controls across all active windows. */
+:root[data-clean-mode="true"] {
+  --titlebar-height: 0px;
+}
+.app.clean-mode {
+  grid-template-rows: minmax(0, 1fr);
+}
+.app.clean-mode .titlebar {
+  display: none;
+}
+.app.clean-mode.workspace-title-tabs .workspace-dock {
+  --dv-tabs-and-actions-container-height: 40px;
+}
+.app.clean-mode .workspace-dock .workspace-window-header {
+  display: none !important;
+  height: 0 !important;
+  min-height: 0 !important;
+}

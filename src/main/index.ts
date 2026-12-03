@@ -6,7 +6,7 @@ import {consumeReloadWindows,createPapersReload,shouldFlushReloadSurface} from '
 /**
  * Papers — Electron main process bootstrap and composition root.
  */
-import { BaseWindow, BrowserWindow, Menu, Notification, WebContentsView, app, dialog, globalShortcut, ipcMain, nativeImage, net, protocol, screen, session, shell, webContents, type WebContents } from 'electron';
+import { BaseWindow, BrowserWindow, Menu, Notification, WebContentsView, app, dialog, globalShortcut, ipcMain, nativeImage, nativeTheme, net, protocol, screen, session, shell, webContents, type WebContents } from 'electron';
 import * as os from 'node:os';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
@@ -171,8 +171,11 @@ registerBackpackProjectSchemePrivileges();
 app.setName('Papers');
 
 if (process.platform === 'linux') {
-  app.commandLine.appendSwitch('js-flags', '--max-old-space-size=256');
+  nativeTheme.themeSource = 'dark';
+  app.commandLine.appendSwitch('js-flags', '--max-old-space-size=192 --optimize-for-size');
   app.commandLine.appendSwitch('renderer-process-limit', '2');
+  app.commandLine.appendSwitch('disable-features', 'SpareRendererForSitePerProcess,BackForwardCache');
+  app.commandLine.appendSwitch('disk-cache-size', '33554432');
   app.commandLine.appendSwitch('disable-background-networking');
   app.commandLine.appendSwitch('disable-extensions');
 }
@@ -510,6 +513,7 @@ const TITLE_BAR_HEIGHT = 40;
 
 interface PapersSettings {
   transparentWindow: boolean;
+  cleanMode: boolean;
   /** Creator-captured window rectangle, restored on every later launch.
    * Absent until "Save current window size" is used. */
   windowBounds?: WindowBounds;
@@ -589,10 +593,18 @@ async function bootstrap(): Promise<void> {
       return safeStorage.encryptString(value).toString('base64');
     },
     open: value => {
-      if (!safeStorage.isEncryptionAvailable() && process.platform === 'linux') {
-        return Buffer.from(value, 'base64').toString('utf8');
+      const buf = Buffer.from(value, 'base64');
+      if (process.platform === 'linux') {
+        if (safeStorage.isEncryptionAvailable()) {
+          try {
+            return safeStorage.decryptString(buf);
+          } catch {
+            // Fall through to plain base64 token saved when keyring was unavailable.
+          }
+        }
+        return buf.toString('utf8');
       }
-      return safeStorage.decryptString(Buffer.from(value, 'base64'));
+      return safeStorage.decryptString(buf);
     },
   }, false, path.resolve(paths.root, '..', '..', 'Working files'));
   let remoteFilesError: string | null = null;
@@ -645,7 +657,78 @@ async function bootstrap(): Promise<void> {
   let papersSettings: PapersSettings = {
     ...(settingsReport.value && typeof settingsReport.value === 'object' ? settingsReport.value : {}),
     transparentWindow: settingsReport.value?.transparentWindow === true,
+    cleanMode: settingsReport.value?.cleanMode === true,
   };
+  const broadcastCleanMode = (enabled: boolean): void => {
+    for (const context of papersWindows.all()) {
+      if (!enabled) {
+        context.owned.projectSurfaces.uncoverTitlebar(40);
+      }
+      if (!context.owned.hostView.webContents.isDestroyed()) {
+        context.owned.hostView.webContents.send('host:event:clean-mode-changed', { enabled });
+        if (!enabled) context.owned.hostView.webContents.invalidate();
+      }
+    }
+  };
+  const setCleanMode = async (enabled: boolean): Promise<boolean> => {
+    papersSettings = { ...papersSettings, cleanMode: enabled };
+    await settingsStore.save(papersSettings);
+    broadcastCleanMode(enabled);
+    return enabled;
+  };
+  const toggleCleanMode = async (): Promise<boolean> => setCleanMode(!papersSettings.cleanMode);
+  let lastF11ToggleAt = 0;
+  const toggleCleanModeFromF11 = (): void => {
+    const now = Date.now();
+    if (now - lastF11ToggleAt < 500) return;
+    lastF11ToggleAt = now;
+    void toggleCleanMode()
+      .then((enabled) => console.log(`[clean-mode] F11 toggled -> ${enabled}`))
+      .catch((error) => console.error('[clean-mode] toggle failed', error));
+  };
+  let linuxF11Registered = false;
+  const setLinuxF11Registered = (shouldRegister: boolean): void => {
+    if (process.platform !== 'linux') return;
+    if (shouldRegister && !linuxF11Registered) {
+      linuxF11Registered = globalShortcut.register('F11', toggleCleanModeFromF11);
+      console.log(`[clean-mode] linux F11 registered=${linuxF11Registered}`);
+    } else if (!shouldRegister && linuxF11Registered) {
+      globalShortcut.unregister('F11');
+      linuxF11Registered = false;
+      console.log('[clean-mode] linux F11 unregistered');
+    }
+  };
+  const syncLinuxF11Shortcut = (): void => {
+    if (process.platform !== 'linux') return;
+    const anyFocused = papersWindows.all().some(
+      (context) =>
+        !context.owned.window.isDestroyed() &&
+        (context.owned.window.isFocused() ||
+          (!context.owned.hostView.webContents.isDestroyed() && context.owned.hostView.webContents.isFocused()) ||
+          context.owned.projectSurfaces.all().some(
+            (surface) => Boolean(surface.webContents && !surface.webContents.isDestroyed() && surface.webContents.isFocused()),
+          )),
+    );
+    setLinuxF11Registered(anyFocused);
+  };
+  app.on('web-contents-created', (_event, contents) => {
+    if (String(contents.getType()) === 'devtools') return;
+    contents.on('focus', () => setLinuxF11Registered(true));
+    contents.on('before-input-event', (event, input) => {
+      if (
+        input.type === 'keyDown' &&
+        (input.key === 'F11' || input.code === 'F11') &&
+        !input.alt &&
+        !input.control &&
+        !input.meta &&
+        !input.shift &&
+        !input.isAutoRepeat
+      ) {
+        event.preventDefault();
+        toggleCleanModeFromF11();
+      }
+    });
+  });
   const applyHostViewBackground = (windowId: number, view: WebContentsView): void => {
     const workspaceDragActive = hostOverlayOwners.get(windowId)?.has('workspace-drag') ?? false;
     const workspaceResizeActive = hostOverlayOwners.get(windowId)?.has('workspace-resize') ?? false;
@@ -1222,6 +1305,16 @@ async function bootstrap(): Promise<void> {
       };
       instance.window.on('move', saveGeometry);
       instance.window.on('resize', saveGeometry);
+      instance.window.on('focus', () => {
+        setLinuxF11Registered(true);
+      });
+      instance.window.on('blur', () => {
+        setTimeout(syncLinuxF11Shortcut, 25);
+      });
+      instance.window.once('closed', () => {
+        setTimeout(syncLinuxF11Shortcut, 25);
+      });
+      syncLinuxF11Shortcut();
       instance.window.on('query-session-end', () => { preservingShutdown = true; });
       void saveSessionWindow(instance).catch(error => console.error('[session] register failed', error));
     },
@@ -1906,18 +1999,27 @@ async function bootstrap(): Promise<void> {
     catalog: () => catalog,
     permissionStore,
     paths,
-    setTitleBarOverlay: (senderId, color, symbolColor) => {
-      // Repaint the native window controls to match the active Papers theme.
+    setTitleBarOverlay: (senderId, color, _symbolColor) => {
+      // Repaint the window surface to match the active Papers theme.
       const windowId = papersWindows.windowForSender(senderId);
       const context = windowId === null ? null : papersWindows.get(windowId);
       if (windowId === null || !context || context.owned.window.isDestroyed() || context.owned.hostView.webContents.isDestroyed()) {
         return;
       }
-      context.owned.window.setTitleBarOverlay?.({ color, symbolColor, height: TITLE_BAR_HEIGHT });
       context.owned.window.setBackgroundColor(
         papersSettings.transparentWindow ? TRANSPARENT_SURFACE_COLOR : color,
       );
       applyHostViewBackground(windowId, context.owned.hostView);
+    },
+    windowControl: (senderId, action) => {
+      const windowId = papersWindows.windowForSender(senderId);
+      const win = windowId === null ? null : papersWindows.get(windowId)?.owned.window;
+      if (!win || win.isDestroyed()) return;
+      if (action === 'minimize') win.minimize();
+      else if (action === 'toggle-maximize') {
+        if (win.isMaximized()) win.unmaximize();
+        else win.maximize();
+      } else if (action === 'close') win.close();
     },
     getSettings: () => ({ ...papersSettings }),
     setTransparentWindow: async (enabled) => {
@@ -1930,6 +2032,7 @@ async function bootstrap(): Promise<void> {
       runtime.setTransparentWindow(enabled);
       for (const runtime of allRuntimes()) runtime.setTransparent(enabled);
     },
+    setCleanMode,
     saveWindowBounds: async (senderId) => {
       // getBounds(), not getContentBounds(): the saved rectangle is restored
       // through the BaseWindow constructor, which takes outer window bounds.
@@ -1954,6 +2057,15 @@ async function bootstrap(): Promise<void> {
   registerHostIpc(facade, (sender, start) => {
     const id = papersWindows.windowForSender(sender.id);
     return nativeFileDrag(id === null ? BrowserWindow.fromWebContents(sender) : papersWindows.get(id)?.owned.window ?? null, start);
+  });
+  ipcMain.handle('papers:clean-mode:toggle', async (event) => {
+    if (!facade.isHostSender(event.sender) && !facade.isBackpackProjectSender(event.sender)) {
+      console.error('[clean-mode] unauthorized sender id=' + event.sender.id);
+      throw new Error('clean-mode toggle called from unauthorized sender');
+    }
+    const next = await toggleCleanMode();
+    console.log(`[clean-mode] dblclick toggled -> ${next}`);
+    return next;
   });
   for (const operation of ['status', 'invite', 'revoke', 'pair'] as const) {
     ipcMain.handle(`host:devices:${operation}`, async (event, deviceId: unknown) => {
@@ -2043,12 +2155,18 @@ async function bootstrap(): Promise<void> {
     })();
     backgroundOwners.set(projectId, pending); void pending.catch(() => { if (backgroundOwners.get(projectId) === pending) backgroundOwners.delete(projectId); }); return pending;
   };
-  for (const backpack of registry.list()) if (!backpack.archived) void backgroundOwner(backpack.id).catch(error => console.warn('Project background owner deferred', error));
+  // On Linux (low-RAM hosts), avoid eagerly spawning a duplicate hidden sync-owner renderer at startup:
+  // prefer the live Proxima surface when open, and spawn backgroundOwner lazily on demand otherwise.
+  if (process.platform !== 'linux') {
+    for (const backpack of registry.list()) if (!backpack.archived) void backgroundOwner(backpack.id).catch(error => console.warn('Project background owner deferred', error));
+  }
   remoteDevices.replaceBackpack=async(share,projection)=>{
     if(share.kind!=='proxima'||await backpackProjects.sharedDataKind(share.projectId)!=='proxima')throw Error('This Backpack is not sharing Proxima data.');
+    const liveRuntime=papersWindows.all().flatMap(context=>context.owned.projectSurfaces.all()).find(surface=>surface.liveProjectId===share.projectId&&surface.webContents&&!surface.webContents.isDestroyed());
+    if (process.platform === 'linux' && liveRuntime) return liveRuntime.replaceSharedData(projection,'another device');
     const owner = await backgroundOwner(share.projectId);
     if (owner && !owner.isDestroyed()) return owner.webContents.executeJavaScript(`(async()=>{for(let n=0;n<200&&!globalThis.__proximaReplaceAll;n++)await new Promise(resolve=>setTimeout(resolve,50));if(!globalThis.__proximaReplaceAll)throw Error('The project sync owner is starting.');return globalThis.__proximaReplaceAll(JSON.parse(${JSON.stringify(JSON.stringify(projection))}),'paired device');})()`);
-    const runtime=papersWindows.all().flatMap(context=>context.owned.projectSurfaces.all()).find(surface=>surface.liveProjectId===share.projectId&&surface.webContents&&!surface.webContents.isDestroyed());
+    const runtime=liveRuntime ?? papersWindows.all().flatMap(context=>context.owned.projectSurfaces.all()).find(surface=>surface.liveProjectId===share.projectId&&surface.webContents&&!surface.webContents.isDestroyed());
     if(!runtime)throw Error('Open Proxima on its owning computer first.');
     return runtime.replaceSharedData(projection,'another device');
   };
@@ -3896,6 +4014,7 @@ const setExclusiveFilter=(selected,other)=>{if(selected.checked)other.checked=fa
       globalInvoke?.release();
       globalInvoke = null;
       if (earlyShortcutRegistered) globalShortcut.unregister('Alt+S');
+      if (linuxF11Registered) { globalShortcut.unregister('F11'); linuxF11Registered = false; }
       startupCommandSurfaceGate?.fail('Papers is shutting down before the command surface finished starting');
       startupCommandSurfaceGate = null;
       hoverInputBridge?.close();

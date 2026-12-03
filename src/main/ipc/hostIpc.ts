@@ -178,8 +178,10 @@ export interface HostFacade {
   setOverlayActive(active: boolean): void;
   setHostOverlayActive(senderId: number, active: boolean, owner?: 'picker' | 'workspace-drag' | 'workspace-resize' | 'window-drag' | 'legacy'): void;
   setTitleBarOverlay(senderId: number, color: string, symbolColor: string): void;
+  windowControl?(senderId: number, action: 'minimize' | 'toggle-maximize' | 'close'): void;
   getSettings(): unknown;
   setTransparentWindow(enabled: boolean): Promise<void>;
+  setCleanMode?(enabled: boolean): Promise<boolean>;
   saveWindowBounds(senderId: number): Promise<{ x: number; y: number; width: number; height: number } | null>;
   clearWindowBounds(): Promise<void>;
   commitWorkspaceTopology(senderId: number, topology: WorkspaceTopologyV1): void;
@@ -585,9 +587,15 @@ export function registerHostIpc(facade: HostFacade, nativeDrag?: (sender: WebCon
   handle('host:layout:set-titlebar', (event, color, symbolColor) =>
     facade.setTitleBarOverlay(event.sender.id, colorSchema.parse(color), colorSchema.parse(symbolColor)),
   );
+  handle('host:app:window-control', (event, action) =>
+    facade.windowControl?.(event.sender.id, z.enum(['minimize', 'toggle-maximize', 'close']).parse(action)),
+  );
   handle('host:settings:get', () => facade.getSettings());
   handle('host:settings:set-transparent-window', (_e, enabled) =>
     facade.setTransparentWindow(z.boolean().parse(enabled)),
+  );
+  handle('host:settings:set-clean-mode', (_e, enabled) =>
+    facade.setCleanMode?.(z.boolean().parse(enabled)) ?? z.boolean().parse(enabled),
   );
   handle('host:settings:save-window-bounds', (event) => facade.saveWindowBounds(event.sender.id));
   handle('host:settings:clear-window-bounds', () => facade.clearWindowBounds());

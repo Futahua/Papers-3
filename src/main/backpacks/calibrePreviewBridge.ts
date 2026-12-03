@@ -33,10 +33,12 @@ function isFile(target: string): boolean {
 }
 
 function candidateRoots(): string[] {
-  const roots = [
-    path.join(process.env['ProgramFiles'] ?? 'C:\\Program Files', 'Calibre2'),
-    path.join(process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)', 'Calibre2'),
-  ];
+  const roots = process.platform === 'win32'
+    ? [
+        path.join(process.env['ProgramFiles'] ?? 'C:\\Program Files', 'Calibre2'),
+        path.join(process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)', 'Calibre2'),
+      ]
+    : ['/usr/bin', '/usr/local/bin'];
   return [...new Set(roots)];
 }
 
@@ -96,10 +98,11 @@ export function createCalibrePreviewBridge(input: {
 }): CalibrePreviewBridge | null {
   let convert: string | null = null;
   let debug: string | null = null;
+  const ext = process.platform === 'win32' ? '.exe' : '';
   for (const root of candidateRoots()) {
-    const candidate = path.join(root, 'ebook-convert.exe');
+    const candidate = path.join(root, `ebook-convert${ext}`);
     if (!convert && isFile(candidate)) convert = candidate;
-    const debugCandidate = path.join(root, 'calibre-debug.exe');
+    const debugCandidate = path.join(root, `calibre-debug${ext}`);
     if (!debug && isFile(debugCandidate)) debug = debugCandidate;
   }
   if (!convert) return null;

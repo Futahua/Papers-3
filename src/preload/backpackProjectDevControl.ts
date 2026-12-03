@@ -137,3 +137,23 @@ ipcRenderer.on(VISUAL_FENCE_REQUEST_CHANNEL, (_event, payload) => {
     || documentInstanceId === null || requestedDocumentInstanceId !== documentInstanceId) return;
   ipcRenderer.send(VISUAL_FENCE_RESPONSE_CHANNEL, { requestId, documentInstanceId, ready: true });
 });
+
+const isBlankTabStripTarget = (raw: EventTarget | null): boolean => {
+  const node = raw as (Element & { parentElement?: Element | null }) | null;
+  const target = node && typeof node.closest === 'function' ? node : node?.parentElement ?? null;
+  if (!target || typeof target.closest !== 'function') return false;
+  if (target.closest('button, a, input, select, textarea, [role="tab"], [role="button"], .pane-window-tab, .slice-group-handle, .dv-tab')) return false;
+  return Boolean(target.closest('.window-slice-header, .pane-window-tabs, [role="tablist"]'));
+};
+document.addEventListener('mousedown', (event) => {
+  if (event.button === 0 && event.detail >= 2 && isBlankTabStripTarget(event.target)) {
+    event.preventDefault();
+  }
+}, true);
+document.addEventListener('dblclick', (event) => {
+  if (event.button !== 0) return;
+  if (isBlankTabStripTarget(event.target)) {
+    event.preventDefault();
+    void ipcRenderer.invoke('papers:clean-mode:toggle').catch((err) => console.error('[clean-mode] dblclick invoke failed', err));
+  }
+}, true);
