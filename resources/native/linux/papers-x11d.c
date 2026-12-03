@@ -551,30 +551,6 @@ typedef struct {
     uint64_t ignore_until_ms;
 } tracked_win_t;
 
-static void keep_visible_above_host(x11_ctx_t *ctx, tracked_win_t *attached, int n_attached, bool visible) {
-    if (!visible || !g_host_win || n_attached <= 0) return;
-    if (get_active(ctx) != g_host_win) return;
-    xcb_window_t *ws = NULL;
-    int n = get_clients(ctx, &ws);
-    int host_idx = -1;
-    for (int i = 0; i < n; i++) {
-        if (ws[i] == g_host_win) { host_idx = i; break; }
-    }
-    if (host_idx >= 0) {
-        for (int a = 0; a < n_attached; a++) {
-            if (!attached[a].visible) continue;
-            int w_idx = -1;
-            for (int i = 0; i < n; i++) {
-                if (ws[i] == attached[a].win) { w_idx = i; break; }
-            }
-            if (w_idx >= 0 && w_idx < host_idx) {
-                raise_win_no_focus(ctx, attached[a].win);
-            }
-        }
-    }
-    free(ws);
-}
-
 static bool poll_native_resizes(x11_ctx_t *ctx, tracked_win_t *attached, int n_attached, const shift_drag_t *drag) {
     if (n_attached <= 0) return false;
     if (drag->active && drag->had_shift) return false;
@@ -672,7 +648,6 @@ static int run_pane_coordinator(x11_ctx_t *ctx, xcb_window_t host_win, int host_
         if (pr == 0) {
             poll_shift_drag(ctx, host_pid, &drag);
             fast_poll = poll_native_resizes(ctx, attached, n_attached, &drag);
-            keep_visible_above_host(ctx, attached, n_attached, visible);
             continue;
         }
         if (pr < 0) continue;
@@ -721,10 +696,9 @@ static int run_pane_coordinator(x11_ctx_t *ctx, xcb_window_t host_win, int host_
                     ewmh_msg(ctx, w, ctx->net_wm_state, 0, ctx->net_wm_state_hidden, 0, 2);
                     ewmh_msg(ctx, w, ctx->net_wm_state, 0, ctx->net_wm_state_max_vert, ctx->net_wm_state_max_horz, 2);
                     xcb_map_window(ctx->c, w);
-                    /* Do NOT set WM_TRANSIENT_FOR: xfwm4 bounces keyboard focus from parent (Papers)
-                       back to transient children, causing docked apps to steal F11. Instead, stack
-                       docked windows above g_host_win via XCB_STACK_MODE_ABOVE. */
-                    xcb_delete_property(ctx->c, w, XCB_ATOM_WM_TRANSIENT_FOR);
+                    if (g_host_win) {
+                        xcb_change_property(ctx->c, XCB_PROP_MODE_REPLACE, w, XCB_ATOM_WM_TRANSIENT_FOR, XCB_ATOM_WINDOW, 32, 1, &g_host_win);
+                    }
                     xcb_flush(ctx->c);
                     if (need_wait) {
                         usleep(45000);
